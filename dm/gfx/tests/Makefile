@@ -1510,6 +1510,14 @@ t_hle_rec_stress: $(OBJ_DIR)/t/t_hle_rec_stress.m.o $(MTL_T_NOHLE_OBJ)
 check_t_hle_rec_stress: t_hle_rec_stress
 	MTL_DEBUG_LAYER=1 ./t_hle_rec_stress
 
+# Rotating scratch render-target recycling & small_working_set (8 GB / iOS) memory-cap regression test
+t_rt_churn_memcap: $(OBJ_DIR)/t/t_rt_churn_memcap.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rt_churn_memcap
+check_t_rt_churn_memcap: t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_churn_memcap
+
 .PHONY: clean
 clean:
 	rm -rf build
