@@ -846,6 +846,51 @@ int main(void) { @autoreleasepool {
     storage_buffer_op_hazards();
     pending_clear_before_clear_tex_and_b2t();
     rt_dims_defers_materialization();
+    // Single-slice whole-level OP_CLEAR_TEX defers into g_lc and folds into the next pass's load action
+    // (1 encoder instead of 2), while a subsequent partial OP_CLEAR_TEX lands the deferred clear first.
+    if (lc_sel_on()) {
+        tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99950,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+        CHECK(mt != nil, "deferred clear_tex target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            int enc0 = g_cm_enc;
+            p_clear_tex ct = {.tex = &t, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0.0f, 1.0f, 0.0f, 1.0f}};
+            clear_tex(&ct);
+            CHECK(g_nlc == 1 && g_cm_enc == enc0, "single whole-level OP_CLEAR_TEX defers into g_lc without opening an encoder");
+            R.rt = (p_set_rt){.n = 1, .color = {&t}}; R.has_rt = 1;
+            CHECK(rp_begin() != nil, "subsequent pass adopts deferred OP_CLEAR_TEX");
+            rp_end();
+            mtl_lc_stats(&t1, &l1);
+            CHECK(g_nlc == 0 && (t1 - t0) == 1 && (l1 - l0) == 0 && g_cm_enc == enc0 + 1,
+                  "deferred OP_CLEAR_TEX folds into 1 render encoder with 0 standalone clears landed");
+            // Whole OP_CLEAR_TEX followed by partial-rect OP_CLEAR_TEX must preserve chronological order.
+            nops = 0;
+            p_clear_tex *ct1 = op(OP_CLEAR_TEX, sizeof(p_clear_tex));
+            *ct1 = (p_clear_tex){.tex = &t, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0.0f, 0.0f, 1.0f, 1.0f}};
+            p_clear_tex *ct2 = op(OP_CLEAR_TEX, sizeof(p_clear_tex));
+            *ct2 = (p_clear_tex){.tex = &t, .r = {2, 2, 0, 4, 4, 1}, .mask = 0xf, .c.f = {1.0f, 0.0f, 0.0f, 1.0f}};
+            op(OP_END, 0);
+            mtl_exec(ops);
+            id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+            res_add(out);
+            enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, 0, 256, 2048);
+            CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "deferred clear_tex + partial clear completes cleanly");
+            const uint8_t blue[4] = {0, 0, 255, 255}, red[4] = {255, 0, 0, 255};
+            int ok = 1;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                int inside = x >= 2 && x < 6 && y >= 2 && y < 6;
+                ok &= !memcmp((const uint8_t *)out.contents + y * 256 + x * 4, inside ? red : blue, 4);
+            }
+            CHECK(ok, "whole deferred OP_CLEAR_TEX lands before later partial OP_CLEAR_TEX");
+            res_remove(out);
+            mtl_tex_release(&t);
+        }
+    }
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }
