@@ -16544,7 +16544,7 @@ typedef struct {
     uint32_t *ab_sblen_cpu; uint64_t ab_sblen_epoch;
     uint64_t ab_sbuf_epoch, ab_sbuf_gen;
     uint64_t ab_cand_gen, ab_cand_ugen;
-    uint64_t ab_dgen, ab_epoch;
+    uint64_t ab_dgen, ab_epoch, ab_cbgen;
     uint64_t vc_vgen;
     __unsafe_unretained id<MTLBuffer> ab_buf; uint8_t *ab_cpu; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass; uint64_t ab_pgen, ab_gen, ab_ugen, ab_mtk_c0_gpu;
     id<MTLLibrary> bflib; NSMutableArray *bffn;
@@ -30194,11 +30194,41 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
 // an area's copies leave once the game has left it (docs/reference/memory.md). On larger devices, the same 10 s sweep runs while OS memory pressure remains at or above mp_act_level()
 // (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE notifies on state transitions, so textures that were still fresh during the initial load-time trim are evicted once they age past PKG_IDLE_DS
 // without flushing recycled render-target heaps). DM_NVN_TEX_EVICT_IDLE=0 / 1 forces the non-pressure sweep off / on; DM_NVN_MEM_PRESSURE=0 disables pressure trims and sweeps.
+typedef struct { void *pk; uint64_t fence; uint32_t used_tu; } vol_pend_ent;
+static vol_pend_ent *g_vol_pend; static size_t g_vol_pend_n, g_vol_pend_cap;
 static uint64_t pkg_sweep_volatile(uint32_t idle_ds, unsigned *n_out) { @autoreleasepool {
     if (n_out) *n_out = 0;
     if (!nvn_purgeable_on()) return 0;
     unsigned n = 0; uint64_t bytes = 0; uint32_t now = g_tu_now;
     uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    const uint32_t want = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT;
+    const uint32_t mask = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT | PKG_RES_GUEST_PUNCHED |
+                          PKG_RES_GPU_VOLATILE | PKG_RES_BUSY | PKG_RES_PERMANENT;
+    // Complete deferred Volatile transitions once every command buffer submitted before reg_bump has finished on the GPU.
+    if (g_vol_pend_n) {
+        size_t keep = 0;
+        for (size_t i = 0; i < g_vol_pend_n; i++) {
+            vol_pend_ent e = g_vol_pend[i];
+            if (e.fence > done) { g_vol_pend[keep++] = e; continue; }
+            NvPkg *pk = CFBridgingRelease(e.pk);
+            if (!pk || pk->retired || pk->ps || !pk->tex || pk->tex.heap || pk->tex.buffer || !pk->pkg_res) continue;
+            if (pk->used_tu > e.used_tu || pk->pkg_res->last_use_fence > e.fence) continue;
+            uint32_t st = atomic_load_explicit(&pk->pkg_res->state, memory_order_acquire);
+            if ((st & mask) != want) continue;
+            if (!nvn_pkg_res_try_begin_volatile(pk->pkg_res)) continue;
+            if (pk->pkg_res->last_use_fence > atomic_load_explicit(&g_done, memory_order_acquire)) {
+                nvn_pkg_res_abort_volatile(pk->pkg_res);
+                continue;
+            }
+            uint64_t b = pk->tex ? pk->tex.allocatedSize : 0;
+            nvn_mtl_set_purgeable(pk->tex, MTLPurgeableStateVolatile);
+            nvn_pkg_res_commit_volatile(pk->pkg_res);
+            nvn_purgeable_note_pkg_volatile(b, +1);
+            n++;
+            bytes += b;
+        }
+        g_vol_pend_n = keep;
+    }
     NSMutableArray<NvPkg *> *pkgs = [NSMutableArray array];
     NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
     nvn_hmap last = {.klen = sizeof(uintptr_t)}, byser_m = {.klen = 8}, *byser = &byser_m, *lastp = &last;
@@ -30231,14 +30261,11 @@ static uint64_t pkg_sweep_volatile(uint32_t idle_ds, unsigned *n_out) { @autorel
         if (pk->stored || pk->movie_gen || pk->sparse || gws_owned(pk->mem, pk->mem + pk->size)) continue;
         if (!pk->pkg_res || pk->pkg_res->last_use_fence > done) continue;
         uint32_t st = atomic_load_explicit(&pk->pkg_res->state, memory_order_acquire);
-        const uint32_t want = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT;
-        const uint32_t mask = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT | PKG_RES_GUEST_PUNCHED |
-                              PKG_RES_GPU_VOLATILE | PKG_RES_BUSY | PKG_RES_PERMANENT;
         if ((st & mask) != want) continue;
         [victims addObject:pk];
     }
     free(last.keys); free(last.vals);
-    if (!victims.count) return 0;
+    if (!victims.count) { if (n_out) *n_out = n; return bytes; }
 
     nvn_hmap ser_drop = {.klen = 8}, *sd = &ser_drop;
     os_unfair_lock_lock(&g_rmu); os_unfair_lock_lock(&g_smu);
@@ -30290,9 +30317,28 @@ static uint64_t pkg_sweep_volatile(uint32_t idle_ds, unsigned *n_out) { @autorel
     os_unfair_lock_unlock(&g_rmu);
     free(ser_drop.keys); free(ser_drop.vals);
 
+    uint64_t cur_fence = atomic_load_explicit(&g_fence, memory_order_acquire);
     uint64_t cur_done = atomic_load_explicit(&g_done, memory_order_acquire);
     for (NvPkg *pk in victims) {
         if (!pk->pkg_res || pk->pkg_res->last_use_fence > cur_done) continue;
+        // Pre-reg_bump bindless texture pool tables may still be in flight on the GPU up to cur_fence;
+        // defer setPurgeableState:Volatile until cur_fence completes so no running command buffer samples a Volatile texture.
+        if (cur_done < cur_fence) {
+            int dup = 0;
+            for (size_t i = 0; i < g_vol_pend_n; i++) {
+                if (g_vol_pend[i].pk == (__bridge void *)pk) { g_vol_pend[i].fence = cur_fence; g_vol_pend[i].used_tu = pk->used_tu; dup = 1; break; }
+            }
+            if (!dup) {
+                if (g_vol_pend_n == g_vol_pend_cap) {
+                    size_t nc = g_vol_pend_cap ? g_vol_pend_cap * 2 : 64;
+                    vol_pend_ent *grown = realloc(g_vol_pend, nc * sizeof *grown);
+                    if (!grown) continue;
+                    g_vol_pend = grown; g_vol_pend_cap = nc;
+                }
+                g_vol_pend[g_vol_pend_n++] = (vol_pend_ent){ (void *)CFBridgingRetain(pk), cur_fence, pk->used_tu };
+            }
+            continue;
+        }
         if (!nvn_pkg_res_try_begin_volatile(pk->pkg_res)) continue;
         if (pk->pkg_res->last_use_fence > atomic_load_explicit(&g_done, memory_order_acquire)) {
             nvn_pkg_res_abort_volatile(pk->pkg_res);
@@ -32214,6 +32260,7 @@ static void gmem_commit_patch(void) {
         *k->w = cur;
         if (k->log) ((__bridge NvGmlLog *)k->log)->map = map; }
 }
+static int gml_overlaps_range(uint64_t lo, uint64_t hi);
 static uint64_t gmem_prune_cold(uint64_t idle_ns, unsigned *n_out) {
     if (n_out) *n_out = 0;
     if (!nvn_gmem_prune_on()) return 0;
@@ -32228,6 +32275,7 @@ static uint64_t gmem_prune_cold(uint64_t idle_ns, unsigned *n_out) {
             if (!p->buf || !p->res || p->res_pend || p->n_other > 0) continue;
             if ((p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && vrange_overlaps(&g_vbuf, p->lo, p->hi)) continue;
             if (!addr_meets(p->lo, p->hi)) continue;
+            if (gml_overlaps_range((uint64_t)p->lo, (uint64_t)p->hi)) continue;
             uint64_t ref_ns = p->gmem_last_ns ? p->gmem_last_ns : p->born;
             if (ref_ns > now || now - ref_ns < idle_ns) continue;
             // Drop from g_addr + g_vtouch and return to g_cand_addr; defer MTLBuffer removal behind active fences.
@@ -32259,7 +32307,8 @@ static uint64_t gmem_prune_cold(uint64_t idle_ns, unsigned *n_out) {
     if (freed_n) {
         nvn_gmem_prune_note_pruned(freed_bytes);
         if (g_gmem_buf) {
-            (void)gmem_map_ex(0);
+            int commit_now = !atomic_load_explicit(&g_sub_open, memory_order_acquire);
+            (void)gmem_map_ex(commit_now);
             gmem_commit_patch();
         }
         if (n_out) *n_out = freed_n;
@@ -32290,6 +32339,18 @@ static uint64_t g_gml_sbw_pgen, g_gml_sbw_key;
 static uint64_t g_gml_arm_sub, g_gml_arm_key, g_gml_arm_shgen; static int g_gml_arm_hit;
 static uint64_t g_gml_rc_sub, g_gml_rc_key, g_gml_rc_cgen;
 static uint64_t g_gml_drw_sub, g_gml_drw_dgen, g_gml_drw_key;
+static int gml_overlaps_range(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 0;
+    pthread_mutex_lock(&g_gml_mu);
+    int hit = g_gml_over;
+    if (!hit && g_gml_n > 0) {
+        int a = 0, b = g_gml_n;
+        while (a < b) { int m = (a + b) / 2; if (g_gml_hi[m] <= lo) a = m + 1; else b = m; }
+        if (a < g_gml_n && g_gml_lo[a] < hi) hit = 1;
+    }
+    pthread_mutex_unlock(&g_gml_mu);
+    return hit;
+}
 static void gml_sub_reset(void) { g_gml_snap_sub = 0; g_gml_sbw_pgen = 0; g_gml_arm_sub = 0; g_gml_rc_sub = 0; g_gml_drw_sub = 0; }
 // Insert [lo, hi) into sorted disjoint g_gml_lo/hi, coalescing adjacent/overlapping intervals. Caller holds g_gml_mu.
 // Returns 1 if newly added/extended, 0 if already contained, -1 if GML_MAX overflowed.
@@ -33943,6 +34004,8 @@ static inline int ab_mtk_c0_ok(__unsafe_unretained NvShader *sh, int nvn_stage) 
 }
 static int args_sub_cache_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ARGS_SUB_CACHE"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_ARGS_SUB_CACHE=0: argument block cache stays scoped to a single render pass"); } return v; }
 static inline __attribute__((always_inline)) int ab_scope_ok(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    uint64_t cbgen = g_cbgen + 1;
+    if (__builtin_expect(sh->ab_cbgen != cbgen, 0)) return 0;
     if (__builtin_expect(sh->ab_pass == g_pass.serial, 1)) return 1;
     return args_sub_cache_on() && sh->ab_epoch == g_arena_epoch && !g_res_check_on
         && !sh->ab_bmask && !g_fb_n && !(nvn_stage == 1 && g_fb_pool_seq == g_draw_seq)
@@ -34080,6 +34143,14 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
             else continue;
             if (g_args_mesh && nvn_stage == 2 && b->kind == NVN_RB_GEOMETRY && (b->reg < 3 || b->reg == 4)) continue;   // mesh-local scratch, as args_check_addresses skips it
             za_check(p[b->aid], "argument block address slot", b->aid); }
+        if (__builtin_expect(sh_has_gmem(sh), 0)) {
+            if (!sh->ab_np) ab_ix_build(sh);
+            if (sh->ab_gmem_aid != 0xff) {
+                p[sh->ab_gmem_aid] = gmem_map_for_encode().gpuAddress;
+                gmem_slot_note(&p[sh->ab_gmem_aid], NULL);
+                za_check(p[sh->ab_gmem_aid], "argument block address slot", sh->ab_gmem_aid);
+            }
+        }
         bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
         sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
         if (sblen) { sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch; }
@@ -34652,8 +34723,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     args_check_addresses(&sh->rf, slots, arg_len, nvn_stage);
     if (gmem_aid >= 0) gmem_slot_note(slots + gmem_aid, gml_taken ? (__bridge void *)g_gml_last : NULL);   // the arena's own CPU address (no contents message: see ubo_read)
     bind_args(en, nvn_stage, metal_vertex, ab, block.gpu, block.off, sh->rf.abi);
-    int pass_only = g_res_check_on || bmask != 0 || g_fb_n != 0 || (nvn_stage == 1 && g_fb_pool_seq == g_draw_seq);
-    sh->ab_buf = ab; sh->ab_cpu = block.cpu; sh->ab_gpu = block.gpu; sh->ab_off = block.off; sh->ab_pass = g_pass.serial; sh->ab_epoch = pass_only ? 0 : g_arena_epoch; sh->ab_samples = g_pass.samples; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_dgen = g_args_dgen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_bmask = bmask;
+    int pass_only = g_res_check_on || bmask != 0 || g_fb_n != 0 || gml_taken != 0 || (nvn_stage == 1 && g_fb_pool_seq == g_draw_seq);
+    sh->ab_buf = ab; sh->ab_cpu = block.cpu; sh->ab_gpu = block.gpu; sh->ab_off = block.off; sh->ab_pass = g_pass.serial; sh->ab_cbgen = g_cbgen + 1; sh->ab_epoch = pass_only ? 0 : g_arena_epoch; sh->ab_samples = g_pass.samples; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_dgen = g_args_dgen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_bmask = bmask;
     sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind == 2 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
     memcpy(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim);
     sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch;
