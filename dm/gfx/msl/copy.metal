@@ -20,12 +20,13 @@ struct DS { float d [[depth(any)]]; uint s [[stencil]]; };
 fragment DS fsds(V in [[stage_in]], depth2d<float> t [[texture(0)]], texture2d<uint> ts [[texture(1)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; DS o; o.d = t.read(uint2(st)); o.s = ts.read(uint2(st)).r; return o; }
 // Hardware VRS (MTLRasterizationRateMap) resolve: maps screen-space fragment coordinates to physical VRS texels (DM_NVN_VRS).
-// p[0].xy = max valid physical coord (phys - 0.5 for colour bilinear, phys - 1.0 for depth nearest), p[0].zw = 1 / phys size.
+// Clamp to the copied texels even when the scratch is larger. The colour sampler uses pixel coordinates.
+// p[0].xy = last texel centre for colour, or last index for depth only. The combined pass has the last depth index in .zw.
 fragment float4 fs_vrs_c(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
                          constant rasterization_rate_map_data &rrm [[buffer(0)]], constant float4 *p [[buffer(1)]]) {
   rasterization_rate_map_decoder dec(rrm);
   float2 pp = clamp(dec.map_screen_to_physical_coordinates(in.p.xy), float2(0.5f), p[0].xy);
-  return t.sample(s, pp * p[0].zw, level(0)); }
+  return t.sample(s, pp, level(0)); }
 fragment D fs_vrs_d(V in [[stage_in]], depth2d<float> t [[texture(0)]],
                     constant rasterization_rate_map_data &rrm [[buffer(0)]], constant float4 *p [[buffer(1)]]) {
   rasterization_rate_map_decoder dec(rrm);
@@ -37,5 +38,5 @@ fragment VRSCD fs_vrs_cd(V in [[stage_in]], texture2d<float> tc [[texture(0)]], 
   rasterization_rate_map_decoder dec(rrm);
   float2 pp = dec.map_screen_to_physical_coordinates(in.p.xy);
   float2 pc = clamp(pp, float2(0.5f), p[0].xy);
-  float2 pd = clamp(pp, float2(0.0f), p[1].xy);
-  VRSCD o; o.c = tc.sample(s, pc * p[0].zw, level(0)); o.d = td.read(uint2(pd)); return o; }
+  float2 pd = clamp(pp, float2(0.0f), p[0].zw);
+  VRSCD o; o.c = tc.sample(s, pc, level(0)); o.d = td.read(uint2(pd)); return o; }

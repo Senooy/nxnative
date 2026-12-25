@@ -9,11 +9,11 @@
 //    - Adversarial hazard: NVN_RB_TEXU UBO pointing at target A rejects memoryless/DontCare and preserves A's exact pixels.
 //    - Adversarial hazard: OP_UPDATE_UB dirtying the UBO read by a later NVN_RB_TEXU draw conservatively rejects memoryless/DontCare.
 //    - Positive + hazard: OP_DISPATCH reading unrelated texture B allows DontCare/memoryless on A; reading A rejects both.
-// 3. Opt-in Hardware Foveated VRS (DM_NVN_VRS=1):
+// 3. Opt-in Hardware Foveated VRS (DM_NVN_VRS=1 or 2):
 //    - Eligible 1280x720 private Color + Depth32Float pass runs with MTLRasterizationRateMap and mapped game scissor.
 //    - Second consecutive VRS pass on the same targets loads in VRS physical space with 0 intermediate resolves.
 //    - Lazy resolve via OP_COPY_T2T / readback expands to full 1280x720 with exact center & outer coverage (zero black band),
-//      zero Metal validation errors, and clean vrs_scratch_trim() reclamation.
+//      including oversized scratch, map eviction, and partial and full cache trims.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -403,9 +403,9 @@ int main(void) { @autoreleasepool {
         settle_all();
     }
 
-    // --- 3. Opt-in Hardware Foveated VRS (DM_NVN_VRS=1) end-to-end ---
+    // --- 3. Opt-in Hardware Foveated VRS end-to-end ---
     if ([g_dev supportsRasterizationRateMapWithLayerCount:1]) {
-        CHECK(vrs_mode() == 1, "DM_NVN_VRS=1 activates foveated VRS on Apple7+");
+        CHECK(vrs_mode() && vrs_mode() == atoi(getenv("DM_NVN_VRS")), "requested VRS mode active on Apple7+");
         NSString *vsrc = @"#include <metal_stdlib>\n"
             "using namespace metal;\n"
             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
@@ -444,6 +444,18 @@ int main(void) { @autoreleasepool {
         tex_t vdst = make_tex(&gpu_pool, 972003, 72ull << 20, W, H, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
         mtl_tex_init(&vcol); mtl_tex_init(&vdep); mtl_tex_init(&vdst);
 
+        // Poison the whole of two larger scratch textures. A resolve copying only the physical
+        // rectangle must never sample this colour (alpha 63) or depth (1.0) along either edge.
+        vrs_scratch_trim(1);
+        id<MTLTexture> wide_c = vrs_scratch_get_excl(MTLPixelFormatRGBA8Unorm, W, H, NULL, 0);
+        id<MTLTexture> wide_d = vrs_scratch_get_excl(MTLPixelFormatDepth32Float, W, H, NULL, 0);
+        id<MTLBuffer> fill; size_t nb = W * H * sizeof(float), off = arena_alloc(nb, &fill);
+        float *poison = (float *)((uint8_t *)fill.contents + off);
+        for (unsigned i = 0; i < W * H; i++) poison[i] = 1.0f;
+        enc_b_copy_buffer_texture(blit(), fill, off, W * 4, nb, MTLSizeMake(W,H,1), wide_c, 0, 0, MTLOriginMake(0,0,0));
+        enc_b_copy_buffer_texture(blit(), fill, off, W * 4, nb, MTLSizeMake(W,H,1), wide_d, 0, 0, MTLOriginMake(0,0,0));
+        settle_all();
+
         mtl_set_frame(20); state_reset(); memset(&R, 0, sizeof R);
         uint64_t vp0 = g_vrs_passes, vr0 = g_vrs_resolves;
         chain_t cv = {0};
@@ -472,6 +484,13 @@ int main(void) { @autoreleasepool {
         CHECK(g_vrs_passes == vp0 + 2 && g_vrs_resolves == vr0,
               "3b: consecutive VRS pass on same targets stays in physical VRS space with 0 resolves");
 
+        // A run of new map dimensions must not retarget the two unresolved attachments.
+        vrs_rrm_ent *pinned = vrs_rrm_get(W, H, vrs_mode());
+        id<MTLRasterizationRateMap> map = pinned->rrm;
+        for (int i = 0; i <= VRS_RRM_MAX; i++) (void)vrs_rrm_get(960 + i * 8, 640, vrs_mode());
+        CHECK(g_nvrs_rrm == VRS_RRM_MAX && pinned->rrm == map && pinned->sw == W && pinned->sh == H,
+              "3b2: map cache eviction preserves a live map");
+
         // OP_COPY_T2T from vcol -> vdst triggers automatic VRS resolve before copy!
         chain_t cv3 = {0};
         emit_copy_t2t(&cv3, &vcol, &vdst, (int)W, (int)H);
@@ -494,22 +513,40 @@ int main(void) { @autoreleasepool {
         rp_end();
         uint8_t *px_big = malloc((size_t)W * H * 4u);
         read_rgba8_rect(tex_mtl(&vdst), W, H, px_big);
-        // Check center (640,360), top-left corner (4,4), bottom-right outer corner (1275,715): all must be (51,204,102,255), NOT black/red!
-        unsigned pts[4][2] = {{640, 360}, {4, 4}, {1275, 4}, {1275, 715}};
+        CHECK(g_nvrs_sc == 2 && g_vrs_sc[0].tex == wide_c && g_vrs_sc[1].tex == wide_d,
+              "3c3: colour and depth reuse larger scratch textures without an allocation");
         int vrs_px_ok = 1;
-        for (int k = 0; k < 4; k++) {
-            size_t off = ((size_t)pts[k][1] * W + pts[k][0]) * 4u;
-            if (abs((int)px_big[off] - 51) > 4 || abs((int)px_big[off + 1] - 204) > 4 || abs((int)px_big[off + 2] - 102) > 4 || px_big[off + 3] != 255) {
+        for (unsigned i = 0; i < W * H; i++) {
+            uint8_t *px = px_big + 4 * i;
+            if (abs((int)px[0] - 51) > 4 || abs((int)px[1] - 204) > 4 || abs((int)px[2] - 102) > 4 || px[3] != 255) {
                 fprintf(stderr, "VRS px(%u,%u) = (%u,%u,%u,%u) expected (51,204,102,255)\n",
-                        pts[k][0], pts[k][1], px_big[off], px_big[off + 1], px_big[off + 2], px_big[off + 3]);
+                        i % W, i / W, px[0], px[1], px[2], px[3]);
                 vrs_px_ok = 0;
+                break;
             }
         }
-        CHECK(vrs_px_ok, "3d: resolved 1280x720 VRS target covers center AND outer corners cleanly with exact VRS depth rejection");
+        CHECK(vrs_px_ok, "3d: colour and depth cover every pixel including the last row and column");
         free(px_big);
 
-        vrs_scratch_trim();
-        CHECK(g_nvrs_sc == 0, "3e: vrs_scratch_trim() releases all cached physical scratch textures");
+        id<MTLTexture> batch[2] = {wide_c, nil};
+        batch[1] = vrs_scratch_get_excl(wide_c.pixelFormat, 960, 544, batch, 1);
+        CHECK(batch[1] && batch[1] != wide_c && g_nvrs_sc == 3, "3e: the same batch cannot alias scratch");
+        CHECK(vrs_scratch_get_excl(wide_c.pixelFormat, 900, 512, NULL, 0) == batch[1],
+              "3f: the smallest covering allocation wins");
+        for (unsigned i = 0; i < 80; i++)
+            (void)vrs_scratch_get_excl(wide_d.pixelFormat, W - i, H - i, NULL, 0);
+        CHECK(g_nvrs_sc == 3 && g_vrs_sc[1].tex == wide_d, "3g: changing shadow sizes reuse one allocation");
+        id<MTLTexture> larger = vrs_scratch_get_excl(wide_c.pixelFormat, W + 64, H + 64, batch, 1);
+        CHECK(larger && larger != wide_c && g_nvrs_sc == 3 && g_vrs_sc[0].tex == wide_c && g_vrs_sc[2].tex == larger,
+              "3g2: growth replaces a smaller scratch without evicting an in-batch texture");
+        g_vrs_tick += 513;
+        (void)vrs_scratch_get_excl(wide_c.pixelFormat, 64, 64, NULL, 0);
+        (void)vrs_scratch_get_excl(wide_d.pixelFormat, W, H, NULL, 0);
+        vrs_scratch_trim(0);
+        CHECK(g_nvrs_sc == 1 && g_vrs_sc[0].tex == wide_d && !g_vrs_sc[1].tex && !g_vrs_sc[2].tex,
+              "3h: a pressure trim drops stale and oversized scratch, including compacted tail references");
+        vrs_scratch_trim(1);
+        CHECK(!g_nvrs_sc && !g_vrs_sc[0].tex, "3i: critical pressure releases all cached physical scratch textures");
 
         mtl_tex_release(&vcol); mtl_tex_release(&vdep); mtl_tex_release(&vdst);
         serial_del(pv1.serial); serial_del(pv2.serial);

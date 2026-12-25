@@ -1533,6 +1533,8 @@ t_phase2_gpu: $(OBJ_DIR)/t/t_phase2_gpu.m.o $(MTL_T_OBJ)
 check_t_phase2_gpu: t_phase2_gpu
 	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=1 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
 	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=2 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=2 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
 
 # NvPkg atomic guest punch, async-signal-safe fault resurrection, syscall read guard, Finalize RW reclaim, swizzle roundtrips
 t_pkg_punch: $(OBJ_DIR)/t/t_pkg_punch.m.o $(MTL_T_NOHLE_OBJ)

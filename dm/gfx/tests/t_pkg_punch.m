@@ -478,7 +478,9 @@ static void *fault_worker_fn(void *arg) {
 }
 
 static void test_nvpkg_batch_phys_footprint(void) {
-    // 4 x 4 MiB (1024x1024 RGBA8) staged in one batch via up_src_ring_copy -> verify NvPkg punch drops >= 12 MiB phys_footprint & 1024 -> 0 mincore
+    // 4 x 4 MiB (1024x1024 RGBA8) uploaded in one batch -> verify NvPkg punch drops >= 12 MiB phys_footprint & 1024 -> 0 mincore.
+    // Exact-size pools (no extra guard pages sharing the same < 128 MiB VM object) keep the pages accounted in phys_footprint across
+    // up_big_src's PROT_READ newBufferWithBytesNoCopy residency commit so phys_footprint measures the full reclaim delta at punch time.
     size_t pg = (size_t)getpagesize();
     tex_fixture_t f[4];
     memset(f, 0, sizeof f);
@@ -494,7 +496,7 @@ static void test_nvpkg_batch_phys_footprint(void) {
             P(nvnTextureBuilderSetLevels)(&tb, 1);
             size_t storage_sz = (size_t)P(nvnTextureBuilderGetStorageSize)(&tb);
             size_t aligned_sz = (storage_sz + pg - 1u) & ~(pg - 1u);
-            f[i].pool_sz = aligned_sz + 2 * pg;
+            f[i].pool_sz = aligned_sz;
             f[i].pool_mem = mmap(NULL, f[i].pool_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             memset(f[i].pool_mem, 0, f[i].pool_sz);
             NVNmemoryPoolBuilder pb;
@@ -503,7 +505,7 @@ static void test_nvpkg_batch_phys_footprint(void) {
             P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
             P(nvnMemoryPoolBuilderSetStorage)(&pb, f[i].pool_mem, f[i].pool_sz);
             CHECK(P(nvnMemoryPoolInitialize)(&f[i].pool, &pb), "batch pool initializes");
-            P(nvnTextureBuilderSetStorage)(&tb, &f[i].pool, (ptrdiff_t)pg);
+            P(nvnTextureBuilderSetStorage)(&tb, &f[i].pool, 0);
             CHECK(P(nvnTextureInitialize)(&f[i].tex, &tb), "batch tex initializes");
             const tex_t *tx = (const tex_t *)&f[i].tex;
             f[i].tex_mem = tx->mem;
@@ -514,7 +516,7 @@ static void test_nvpkg_batch_phys_footprint(void) {
             fill_format_linear(NVN_FORMAT_RGBA8, lin, (size_t)rows * row_bytes, rows, row_bytes, 1024, 1024, 0xCA000000u + (uint32_t)i);
             nvn_swizzle(&tx->d, 0, 0, lin, row_bytes, (uint8_t *)f[i].tex_mem);
             free(lin);
-            P(nvnMemoryPoolFlushMappedRange)(&f[i].pool, (ptrdiff_t)pg, f[i].tex_sz);
+            P(nvnMemoryPoolFlushMappedRange)(&f[i].pool, 0, f[i].tex_sz);
         }
         mtl_sub_begin();
         for (int i = 0; i < 4; i++) {
@@ -630,6 +632,18 @@ static void test_fault_write_concurrency_and_syscall(void) {
     nvn_resurrect_stats(&c2, &r2, &w2, &ns2);
     printf("  [OK] fault storm stats: total=%llu reads=%llu writes=%llu avg=%.3f ms/page\n",
            c2, r2, w2, c2 ? ((double)ns2 / 1e6 / (double)c2) : 0.0);
+
+    // A readable predecessor alone does not establish a stream. Jump away and back,
+    // then follow a host-prepared range with a native load. Neither may read ahead.
+    volatile uint8_t *seek = (volatile uint8_t *)(plo + 128 * pg);
+    uint64_t before_seek = nvn_dirty_punched_pages();
+    (void)seek[0];
+    (void)seek[64 * pg];
+    (void)seek[pg];
+    CHECK(before_seek - nvn_dirty_punched_pages() == 3, "nonsequential loads restore no additional pages");
+    dm_guest_read_prepare((const void *)(seek + 96 * pg), pg);
+    (void)seek[97 * pg];
+    CHECK(before_seek - nvn_dirty_punched_pages() == 5, "a host read does not prime native read-ahead");
 
     fixture_destroy(&f);
 }
@@ -756,6 +770,82 @@ static void test_pkg_res_detach_on_finalize(void) {
     printf("  [OK] nvnMemoryPoolFinalize detaches stale pkg_res before VA reuse\n");
 }
 
+// Native loads have no length hint. Only a forward stream through the same cached
+// upload may restore more than one page, with no second GPU readback for speculation.
+static void test_sequential_read_faults(void) {
+    size_t pg = (size_t)getpagesize();
+    tex_fixture_t f;
+    CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x98341527u) == 0,
+          "sequential fault fixture initializes");
+    nvn_mtl_punch_drain();
+    volatile uint8_t *src = f.tex_mem;
+    size_t pages = f.tex_sz / pg;
+    uint64_t stamp = nvn_dirty_now(), calls = nvn_resurrect_calls(), reads, after;
+    nvn_resurrect_stats(NULL, &reads, NULL, NULL);
+    CHECK(src[0] == f.golden[0] && count_resident_pages(f.tex_mem, f.tex_sz) == 1,
+          "isolated first load restores exactly one page");
+    CHECK(src[pg] == f.golden[pg] && count_resident_pages(f.tex_mem, f.tex_sz) == NVN_DIRTY_READ_WINDOW,
+          "second consecutive load restores one bounded window");
+    int exact = 1;
+    for (size_t p = 2; p < pages; p++) {
+        if (src[p * pg] != f.golden[p * pg]) exact = 0;
+    }
+    nvn_resurrect_stats(NULL, &after, NULL, NULL);
+    calls = nvn_resurrect_calls() - calls;
+    CHECK(exact && memcmp(f.tex_mem, f.golden, f.tex_sz) == 0, "native stream is bit-exact across every window");
+    CHECK(after - reads == pages && calls == 1 + (pages + NVN_DIRTY_READ_WINDOW - 1) / NVN_DIRTY_READ_WINDOW,
+          "worker requests count windows separately from restored pages");
+    CHECK(!nvn_dirty_since(f.tex_mem, f.tex_sz, stamp), "read-ahead does not dirty the stream");
+    src[3 * pg + 1] = 0xA7;
+    CHECK(nvn_dirty_since((uint8_t *)f.tex_mem + 3 * pg, pg, stamp) &&
+          !nvn_dirty_since((uint8_t *)f.tex_mem + 4 * pg, pg, stamp),
+          "a prefetched page still faults and stamps only the written page");
+    printf("  [OK] native sequential read: %zu pages in %llu worker requests\n", pages, (unsigned long long)calls);
+    fixture_destroy(&f);
+}
+
+static void test_read_fault_boundaries(void) {
+    size_t pg = (size_t)getpagesize();
+    tex_fixture_t f;
+    CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 256, 256, 2, 0, 0x12984567u) == 0,
+          "two-level fault fixture initializes");
+    // The guard page immediately following the first texture holds a second, independent upload.
+    size_t level0 = 256u * 256u * 4u;
+    NVNtextureBuilder tb;
+    NVNtexture neighbor;
+    P(nvnTextureBuilderSetDefaults)(&tb);
+    P(nvnTextureBuilderSetDevice)(&tb, &g_nvn_dev);
+    P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
+    P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+    P(nvnTextureBuilderSetSize2D)(&tb, 64, 64);
+    P(nvnTextureBuilderSetLevels)(&tb, 1);
+    size_t size = (size_t)P(nvnTextureBuilderGetStorageSize)(&tb);
+    if (size != pg || f.tex_sz % pg || f.tex_sz / pg >= NVN_DIRTY_READ_WINDOW) {
+        fixture_destroy(&f);
+        return; // The adjacent single-page fixture needs 16 KiB host pages.
+    }
+    P(nvnTextureBuilderSetStorage)(&tb, &f.pool, (ptrdiff_t)(pg + f.tex_sz));
+    CHECK(P(nvnTextureInitialize)(&neighbor, &tb), "adjacent texture initializes");
+    uint8_t *next = (uint8_t *)f.tex_mem + f.tex_sz;
+    memset(next, 0x5C, pg);
+    P(nvnMemoryPoolFlushMappedRange)(&f.pool, (ptrdiff_t)(pg + f.tex_sz), pg);
+    mtl_sub_begin();
+    CHECK(tex_mtl((const tex_t *)&neighbor) != nil, "adjacent texture uploads");
+    mtl_wait(mtl_sub_commit(), 5000000000ull);
+    nvn_mtl_punch_drain();
+    CHECK(count_resident_pages(f.tex_mem, f.tex_sz + pg) == 0, "both adjacent uploads start punched");
+    volatile uint8_t *src = f.tex_mem;
+    CHECK(src[0] == f.golden[0] && src[pg] == f.golden[pg] &&
+          count_resident_pages(f.tex_mem, level0) == level0 / pg &&
+          count_resident_pages((uint8_t *)f.tex_mem + level0, f.tex_sz - level0 + pg) == 0,
+          "read-ahead stops before a mip requiring another readback");
+    CHECK(src[level0] == f.golden[level0] && memcmp(f.tex_mem, f.golden, f.tex_sz) == 0 &&
+          count_resident_pages(next, pg) == 0, "stream never restores the next texture in the same pool");
+    CHECK(*(volatile uint8_t *)next == 0x5C, "adjacent owner restores its own bytes on demand");
+    P(nvnTextureFinalize)(&neighbor);
+    fixture_destroy(&f);
+}
+
 // ---------- 6. Multi-page batch prep_read + same-page concurrent read/write collision ----------
 typedef struct {
     volatile uint8_t *base;
@@ -866,7 +956,6 @@ static void test_batch_prep_read_and_same_page_race(void) {
 int main(void) { @autoreleasepool {
     setenv("DM_NVN_GUEST_PUNCH", "1", 1);
     setenv("DM_NVN_POOL_FINALIZE_FREE", "1", 1);
-    setenv("DM_NVN_UPLOAD_SRC_COPY", "1", 1);
     crash_install();
     mtl_init();
     gpa = (PFNNVNDEVICEGETPROCADDRESSPROC)h_nvnBootstrapLoader("nvnDeviceGetProcAddress");
@@ -882,6 +971,8 @@ int main(void) { @autoreleasepool {
     test_fault_write_concurrency_and_syscall();
     test_pool_finalize_rw_reclaim();
     test_pkg_res_detach_on_finalize();
+    test_sequential_read_faults();
+    test_read_fault_boundaries();
     test_batch_prep_read_and_same_page_race();
 
     P(nvnDeviceFinalize)(&g_nvn_dev);

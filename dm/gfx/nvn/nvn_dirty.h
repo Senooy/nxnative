@@ -45,5 +45,8 @@ void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // 
 void nvn_dirty_set_resurrect_hooks(int (*resurrect_page)(uintptr_t page_addr, int is_write),
                                    int (*reclaim_punch)(uintptr_t lo, size_t len));
 void nvn_dirty_set_resurrect_range_hook(int (*resurrect_range)(uintptr_t page_addr, size_t npages, int is_write));
+// Native read fault: only the first page is required. Return the number restored, never crossing into another texture.
+enum { NVN_DIRTY_READ_WINDOW = 32 };
+void nvn_dirty_set_resurrect_read_hook(int (*read_fault)(uintptr_t page_addr, size_t max_pages));
 int nvn_dirty_punch_pages(uintptr_t lo, uintptr_t hi);   // Transition exclusive interior PG_PROT pages [lo, hi) -> PG_PUNCHED; returns 0 or -1
 uint64_t nvn_dirty_punched_pages(void);                  // Current count of PG_PUNCHED pages across all ranges

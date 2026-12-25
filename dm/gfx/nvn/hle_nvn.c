@@ -3169,10 +3169,11 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // before a concurrent present thread can enqueue a new present for *idx. Horizon hands an image back once the compositor has taken the next present
     // in its place, so the GPU has finished that later frame: games pace their CPU-written per-frame data by the acquire's sync alone (Xenoblade DE/3/2).
     uint64_t at = 0, tk = 0, nx = 0;
+    unsigned slots = o->ntex > 2 ? mtl_snap_capacity() : 0;
     pthread_mutex_lock(&acq_mu);
     *idx = window_image(o, window_active(o));
     if (*idx >= 0 && *idx < 4) {
-        at = o->avail[*idx];
+        at = nvn_pace_acquire(&o->snap_avail, slots < (unsigned)o->ntex ? slots : 0, o->avail[*idx]);
         tk = o->ticket[*idx]; o->ticket[*idx] = 0;
         nx = o->next_ticket[*idx]; o->next_ticket[*idx] = 0;
     }
@@ -4104,6 +4105,12 @@ static void fstep_tick(const win_t *o, int c) {
     double shown = prev ? span / v : 0, gpu = 0; prev = st; int gpu_on = 0;
     for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; gpu_on = 1; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
+    if (g_tsv && raw) {
+        // Record the inputs used at this present. @gpu_ms is backfilled on the GPU work's own frame later.
+        trow(g_frame, "@fstep_cpu_ms", cpu * v / 1e6);
+        trow(g_frame, "@fstep_gpu_ms", gpu_on ? gpu * v / 1e6 : -1);
+        trow(g_frame, "@fstep_cost_ms", cost * v / 1e6);
+    }
     const char *kwhy; int kmin = fstep_hz() / c, kmax = fstep_kmax(c, &kwhy), k0 = g_fs.k;   // at 120 fps a late frame steps down to 60 while fps_hold allows it, and no further (fstep_kmax)
     int kmin0 = g_fs.kmin, probe0 = g_fs.probe;
     uint64_t probes0 = g_fs.probes, failed0 = g_fs.failed;
@@ -4172,6 +4179,7 @@ static void fstep_tick(const win_t *o, int c) {
         if (nvn_fstep_same(&g_fs)) w += snprintf(why + w, sizeof why - w, ", cost %.2f× the cost that held hold %d", g_fs.ccur / g_fs.cref, kmin);
         if (w >= (int)sizeof why) w = sizeof why - 1;   // snprintf returns the length it would have written
         if (g_fs.uprobe == 1 && nvn_fstep_unpaced(&g_fs)) snprintf(why + w, sizeof why - w, ", GPU fits a shorter hold, frames not waiting in the pacing");
+        else if (g_fs.uprobe == 1 && gslow == FSTEP_SLOW_FIT) snprintf(why + w, sizeof why - w, ", GPU fits hold %d on average", kmin);
         else if (g_fs.uprobe == 2 && gr > 0) snprintf(why + w, sizeof why - w, ", GPU %.2f at hold %d, %.2f at hold %d by the failed probes, which fits hold %d", g_fg.cur, g_fg.k, g_fg.cur / gr, kmin, g_fs.k);
         else if (g_fs.uprobe == 3 && gr > 0) snprintf(why + w, sizeof why - w, ", GPU %.2f at hold %d, %.2f at hold %d by the failed probes (re-check)", g_fg.cur, g_fg.k, g_fg.cur / gr, kmin);
         if (g_fs.k > k0 && g_fs.cref > 0) snprintf(held, sizeof held, "; hold %d held at %.2f", kmin, g_fs.cref);   // what a probe compares the longer hold's cost with
@@ -4391,7 +4399,12 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
       int paced = !dm_detclock_enabled() && !follow && period > 0 && g_hz > 0;
       dm_vi_frame_queued(g_frame, paced ? now : 0, paced ? pc.target : 0, paced ? 1000000000ull / (native_120() ? 120 : (uint64_t)g_hz) : 0);
       if (!presented) dm_vi_frame_ticket(g_frame, 0); }
-    if (idx >= 0 && idx < 4) { pthread_mutex_lock(&acq_mu); o->avail[idx] = period ? slot + period : 0; pthread_mutex_unlock(&acq_mu); }
+    if (idx >= 0 && idx < 4) {
+        pthread_mutex_lock(&acq_mu);
+        o->avail[idx] = period ? slot + period : 0;
+        nvn_pace_record(&o->snap_avail, o->avail[idx]);
+        pthread_mutex_unlock(&acq_mu);
+    }
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
     if (pn > 9) { uint64_t n = pn - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);

@@ -161,6 +161,7 @@ static _Atomic uint64_t g_adds_total;
 static _Atomic uint64_t g_punched_live, g_res_epoch;
 static int (*g_resurrect_cb)(uintptr_t page_addr, int is_write);
 static int (*g_resurrect_range_cb)(uintptr_t page_addr, size_t npages, int is_write);
+static int (*g_resurrect_read_cb)(uintptr_t page_addr, size_t max_pages);
 static int (*g_reclaim_punch_cb)(uintptr_t lo, size_t len);
 void nvn_dirty_set_resurrect_hooks(int (*resurrect_page)(uintptr_t page_addr, int is_write),
                                    int (*reclaim_punch)(uintptr_t lo, size_t len)) {
@@ -169,6 +170,9 @@ void nvn_dirty_set_resurrect_hooks(int (*resurrect_page)(uintptr_t page_addr, in
 }
 void nvn_dirty_set_resurrect_range_hook(int (*resurrect_range)(uintptr_t page_addr, size_t npages, int is_write)) {
     g_resurrect_range_cb = resurrect_range;
+}
+void nvn_dirty_set_resurrect_read_hook(int (*read_fault)(uintptr_t page_addr, size_t max_pages)) {
+    g_resurrect_read_cb = read_fault;
 }
 uint64_t nvn_dirty_punched_pages(void) { return atomic_load_explicit(&g_punched_live, memory_order_relaxed); }
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
@@ -560,8 +564,8 @@ static int resurrect_page_at(range_t *r, uintptr_t p, int is_write) {
         if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) {
             int rc = g_resurrect_cb(pg_addr, is_write);
             if (rc == 0) {
-                atomic_fetch_sub_explicit(&g_punched_live, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&g_res_epoch, 1, memory_order_release);
+                atomic_fetch_sub_explicit(&g_punched_live, 1, memory_order_release);
                 if (is_write) {
                     stamp_page(r, p); watch_note(r, p); own_note();
                     atomic_store(&r->state[p], PG_NONE);
@@ -577,15 +581,23 @@ static int resurrect_page_at(range_t *r, uintptr_t p, int is_write) {
             if (!busy_wait(r, p)) return 0;
             continue;
         }
+        // A read may have restored this page after prep_write saw PG_PUNCHED.
+        // The syscall that follows needs a writable, stamped page even if the read won.
+        if (is_write && (st == PG_PROT || st == PG_OPEN)) {
+            if (!take_page(r, p, &st)) continue;
+            unprotect_page(r, p);
+            return 1;
+        }
         if (!is_write && (st == PG_PROT || st == PG_NONE || st == PG_OPEN)) return 1;
         return 0;
     }
 }
+static size_t resurrect_pages_run(range_t *r, uintptr_t p, uintptr_t q, int read_fault);
 static int fault_handle_page(range_t *r, uintptr_t p, int is_write, int *saw_punched_or_busy) {
     if (!is_write) {
         uint8_t st = atomic_load(&r->state[p]);
         if (st == PG_PROT) return 0;   // keep if (!is_write) return 0 for PG_PROT
-        if (st == PG_BUSY) {
+        while (st == PG_BUSY) {
             *saw_punched_or_busy = 1;
             if (!busy_wait(r, p)) return 0;
             st = atomic_load(&r->state[p]);
@@ -593,6 +605,13 @@ static int fault_handle_page(range_t *r, uintptr_t p, int is_write, int *saw_pun
         }
         if (st == PG_PUNCHED) {
             *saw_punched_or_busy = 1;
+            // A preceding readable page is only a hint. The worker checks for a sequential
+            // read of this exact upload. Never wait for another page while holding this one.
+            if (g_resurrect_read_cb && p && atomic_load_explicit(&r->state[p - 1], memory_order_relaxed) == PG_PROT) {
+                uintptr_t last = (re(r) - rb(r) - 1) >> g_shift;
+                if (resurrect_pages_run(r, p, last, 1)) return 1;
+                // A concurrent fault may have claimed p first, or a larger remap failed.
+            }
             return resurrect_page_at(r, p, 0);
         }
         return 0;
@@ -741,10 +760,10 @@ static void prep_write(void *addr, size_t len) {
     }
     if (in) own_note();   // whatever its pages' state: one another thread wrote first is writable already
 }
-static size_t resurrect_pages_run(range_t *r, uintptr_t p, uintptr_t q) {
-    if (!g_resurrect_range_cb) return resurrect_page_at(r, p, 0) ? 1u : 0u;
+static size_t resurrect_pages_run(range_t *r, uintptr_t p, uintptr_t q, int read_fault) {
+    if (!read_fault && !g_resurrect_range_cb) return resurrect_page_at(r, p, 0) ? 1u : 0u;
     enum { RUN_MAX = 256 };
-    uintptr_t limit = p + RUN_MAX - 1;
+    uintptr_t limit = p + (read_fault ? NVN_DIRTY_READ_WINDOW : RUN_MAX) - 1;
     if (limit > q) limit = q;
     size_t n = 0;
     for (uintptr_t i = p; i <= limit; i++) {
@@ -752,14 +771,18 @@ static size_t resurrect_pages_run(range_t *r, uintptr_t p, uintptr_t q) {
         if (!atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) break;
         n++;
     }
-    if (!n) return 0;
+    // The first page may have joined another reader's speculative suffix since
+    // prep_read saw it punched. Wait for that reader to map it or give it back.
+    if (!n) return !read_fault && resurrect_page_at(r, p, 0) ? 1u : 0u;
     uintptr_t pg_addr = rb(r) + (p << g_shift);
-    int done = g_resurrect_range_cb(pg_addr, n, 0);
+    int done = read_fault ? g_resurrect_read_cb(pg_addr, n) : g_resurrect_range_cb(pg_addr, n, 0);
     if (done < 0) done = 0;
     if ((size_t)done > n) done = (int)n;
     if (done > 0) {
-        atomic_fetch_sub_explicit(&g_punched_live, (uint64_t)done, memory_order_relaxed);
+        // A second fault may be in flight on the last punched page. Publish the retry
+        // epoch before the live count can reach zero, and PROT only after the remap.
         atomic_fetch_add_explicit(&g_res_epoch, 1, memory_order_release);
+        atomic_fetch_sub_explicit(&g_punched_live, (uint64_t)done, memory_order_release);
         for (size_t i = 0; i < (size_t)done; i++) atomic_store(&r->state[p + i], PG_PROT);
     }
     for (size_t i = (size_t)done; i < n; i++) atomic_store(&r->state[p + i], PG_PUNCHED);
@@ -780,9 +803,9 @@ static void prep_read(const void *addr, size_t len) {
                 uintptr_t p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
                 for (uintptr_t k = p; k <= q; ) {
                     uint8_t st = atomic_load(&r->state[k]);
-                    if (st == PG_BUSY) { busy_wait(r, k); st = atomic_load(&r->state[k]); }
+                    if (st == PG_BUSY && busy_wait(r, k)) continue;
                     if (st == PG_PUNCHED) {
-                        size_t done = resurrect_pages_run(r, k, q);
+                        size_t done = resurrect_pages_run(r, k, q, 0);
                         if (done) { acted = 1; k += done; continue; }
                     }
                     k++;

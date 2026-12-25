@@ -63,7 +63,28 @@ static int all_zero(id<MTLTexture> t) {
     return 1;
 }
 
+static void check_cap_victim(void) {
+    uint64_t now = 1000000000;
+    rh_desc_key hot = {.width = 731, .height = 411};
+    for (unsigned f = 1; f <= 3; f++) rh_hot_note_locked(&hot, f);
+    for (unsigned i = 0; i < 2 * RH_HOT_N; i++)
+        rh_hot_note_locked(&(rh_desc_key){.width = 100 + i}, 4);
+    CHECK(rh_hot_key_locked(&hot, 4), "one-off descriptions do not flush a frequently requested size");
+    rh_ent e[] = {{.has_tex = 1, .key = hot, .t = now - 20}, {.t = now + 1}, {.has_tex = 1, .t = now - 10}};
+    CHECK(rh_age(&e[1], now) == 0, "a concurrent release cannot look older than the idle timeout");
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 2, "evict the oldest cold entry at the cap");
+    e[2].key = hot;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 1, "evict a bare heap before a recent exact match");
+    e[1].key = hot; e[1].has_tex = 1;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 0, "an all-hot cache still gives up the oldest entry");
+    e[1].has_tex = 0;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now + 250000000, 4) == 0, "protection expires even for a frequent descriptor");
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 34) == 0, "an old burst does not buy permanent protection");
+    memset(g_rh_hot, 0, sizeof g_rh_hot);
+}
+
 int main(void) { @autoreleasepool {
+    check_cap_victim();
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
     CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP && rh_cap_bytes(12ull << 30) == RH_CAP_LARGE && rh_cap_bytes(16ull << 30) == RH_CAP_XLARGE,
           "recycled heap cap uses 64 MiB under 6 GiB, 384 MiB at 12 GiB, 512 MiB at >= 16 GiB, and 256 MiB otherwise");
