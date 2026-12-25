@@ -25,6 +25,7 @@ enum {
 
 typedef struct nvn_pkg_res {
     _Atomic uint32_t state;     // Bitmask of PKG_RES_*
+    uint64_t  uid;              // Monotonic registration ID (prevents ABA in swz_cache without retaining MTLTexture)
     uintptr_t punch_lo;         // 16 KiB-aligned interior exclusive start
     uintptr_t punch_hi;         // 16 KiB-aligned interior exclusive end
     uintptr_t pkg_base;         // Full texture guest mem start
@@ -64,6 +65,7 @@ void nvn_pkg_res_abort_punch(nvn_pkg_res_t *res);
 
 bool nvn_pkg_res_try_begin_resurrect(nvn_pkg_res_t *res);
 void nvn_pkg_res_commit_resurrect_page(nvn_pkg_res_t *res);
+int  nvn_pkg_res_commit_resurrect_pages(nvn_pkg_res_t *res, uint32_t npages);
 void nvn_pkg_res_abort_resurrect(nvn_pkg_res_t *res);
 
 bool nvn_pkg_res_try_begin_volatile(nvn_pkg_res_t *res);

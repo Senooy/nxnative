@@ -10,6 +10,7 @@ extern "C" {
 
 void nvn_resurrect_ensure_started(void);
 int nvn_resurrect_from_fault(uintptr_t page_addr, int is_write);
+int nvn_resurrect_pages_from_fault(uintptr_t page_addr, size_t npages, int is_write);
 void nvn_resurrect_stats(uint64_t *count, uint64_t *read_faults, uint64_t *write_faults, uint64_t *ns_total);
 
 // Implemented in nvn_mtl.m (weak fallback in nvn_resurrect.m for non-Metal unit tests).

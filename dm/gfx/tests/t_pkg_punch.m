@@ -756,6 +756,113 @@ static void test_pkg_res_detach_on_finalize(void) {
     printf("  [OK] nvnMemoryPoolFinalize detaches stale pkg_res before VA reuse\n");
 }
 
+// ---------- 6. Multi-page batch prep_read + same-page concurrent read/write collision ----------
+typedef struct {
+    volatile uint8_t *base;
+    const uint8_t *golden;
+    size_t npages;
+    size_t pg;
+    int tid;
+    int is_writer;
+    _Atomic int *start;
+    _Atomic int *bad;
+} collide_worker_t;
+
+static void *collide_worker_fn(void *arg) {
+    crash_thread_init();
+    collide_worker_t *w = arg;
+    while (!atomic_load_explicit(w->start, memory_order_acquire)) {}
+    for (size_t idx = 0; idx < w->npages; idx++) {
+        volatile uint8_t *page = w->base + idx * w->pg;
+        if (w->is_writer) {
+            size_t woff = 512u + (size_t)w->tid * 16u;
+            uint32_t tag = 0xBEEF0000u | (uint32_t)(w->tid << 8) | (uint32_t)idx;
+            volatile uint32_t *dst = (volatile uint32_t *)(page + woff);
+            *dst = tag;
+            if (*dst != tag) atomic_fetch_add(w->bad, 1);
+        } else {
+            const uint8_t *g = w->golden + idx * w->pg;
+            if (page[0] != g[0] || page[256] != g[256] || page[w->pg - 1u] != g[w->pg - 1u]) {
+                atomic_fetch_add(w->bad, 1);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_batch_prep_read_and_same_page_race(void) {
+    size_t pg = (size_t)getpagesize();
+    tex_fixture_t f;
+    @autoreleasepool {
+        CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x13572468u) == 0,
+              "4 MiB RGBA8 fixture initializes for batch prep_read test");
+    }
+    uintptr_t plo = ((uintptr_t)f.tex_mem + pg - 1u) & ~(pg - 1u);
+    uintptr_t phi = ((uintptr_t)f.tex_mem + f.tex_sz) & ~(pg - 1u);
+    size_t npages = (phi - plo) / pg;
+    nvn_mtl_punch_drain();
+    CHECK(npages >= 128 && count_resident_pages((const void *)plo, phi - plo) == 0,
+          "batch prep_read fixture starts fully punched");
+
+    // 6a. Same-page head-on collision: 4 readers + 2 writers hit pages [0..31] in lockstep order.
+    size_t race_pages = 32;
+    enum { NTHR = 6 };
+    pthread_t th[NTHR];
+    collide_worker_t args[NTHR];
+    _Atomic int start = 0, bad = 0;
+    for (int i = 0; i < NTHR; i++) {
+        args[i] = (collide_worker_t){
+            .base = (volatile uint8_t *)plo,
+            .golden = f.golden + (size_t)(plo - (uintptr_t)f.tex_mem),
+            .npages = race_pages,
+            .pg = pg,
+            .tid = i,
+            .is_writer = (i >= 4),
+            .start = &start,
+            .bad = &bad,
+        };
+        pthread_create(&th[i], NULL, collide_worker_fn, &args[i]);
+    }
+    atomic_store_explicit(&start, 1, memory_order_release);
+    for (int i = 0; i < NTHR; i++) pthread_join(th[i], NULL);
+    CHECK(atomic_load(&bad) == 0, "same-page lockstep reader/writer race saw 0 crashes and 0 mismatches");
+
+    // 6b. Multi-page batch dm_guest_read_prepare on pages [32..95] leaves [96..npages) punched.
+    size_t batch1 = 64;
+    uintptr_t b1 = plo + race_pages * pg;
+    CHECK(count_resident_pages((const void *)b1, batch1 * pg) == 0, "batch1 pages start punched");
+    uint64_t c0 = 0, r0 = 0, w0 = 0, ns0 = 0;
+    nvn_resurrect_stats(&c0, &r0, &w0, &ns0);
+    dm_guest_read_prepare((const void *)b1, batch1 * pg);
+    uint64_t c1 = 0, r1 = 0, w1 = 0, ns1 = 0;
+    nvn_resurrect_stats(&c1, &r1, &w1, &ns1);
+    CHECK(count_resident_pages((const void *)b1, batch1 * pg) == batch1,
+          "dm_guest_read_prepare batch1 resurrects all 64 pages");
+    CHECK(memcmp((const void *)b1, f.golden + (size_t)(b1 - (uintptr_t)f.tex_mem), batch1 * pg) == 0,
+          "dm_guest_read_prepare batch1 bytes match golden bit-for-bit");
+    size_t rem_pages = npages - race_pages - batch1;
+    uintptr_t b2 = b1 + batch1 * pg;
+    CHECK(count_resident_pages((const void *)b2, rem_pages * pg) == 0,
+          "pages beyond batch1 remain punched (lazy residency preserved)");
+
+    // 6c. Prepare remaining pages -> punched_bytes drops to 0 (swz_cache auto-evicts immediately).
+    dm_guest_read_prepare((const void *)b2, rem_pages * pg);
+    uint64_t c2 = 0, r2 = 0, w2 = 0, ns2 = 0;
+    nvn_resurrect_stats(&c2, &r2, &w2, &ns2);
+    CHECK(count_resident_pages((const void *)b2, rem_pages * pg) == rem_pages,
+          "dm_guest_read_prepare batch2 resurrects all remaining pages");
+    CHECK(memcmp((const void *)b2, f.golden + (size_t)(b2 - (uintptr_t)f.tex_mem), rem_pages * pg) == 0,
+          "dm_guest_read_prepare batch2 bytes match golden bit-for-bit");
+    uint64_t live_cnt = 0, punched_bytes = 0, vol_cnt = 0;
+    nvn_pkg_res_stats(&live_cnt, &punched_bytes, &vol_cnt);
+    CHECK(punched_bytes == 0, "punched_bytes returns to 0 after full texture batch resurrection");
+    printf("  [OK] batch prep_read: %zu pages in %.3f ms (%.4f ms/page), lockstep race 0 mismatches\n",
+           batch1 + rem_pages, (double)(ns2 - ns0) / 1e6,
+           (double)(ns2 - ns0) / 1e6 / (double)(batch1 + rem_pages));
+
+    fixture_destroy(&f);
+}
+
 int main(void) { @autoreleasepool {
     setenv("DM_NVN_GUEST_PUNCH", "1", 1);
     setenv("DM_NVN_POOL_FINALIZE_FREE", "1", 1);
@@ -775,6 +882,7 @@ int main(void) { @autoreleasepool {
     test_fault_write_concurrency_and_syscall();
     test_pool_finalize_rw_reclaim();
     test_pkg_res_detach_on_finalize();
+    test_batch_prep_read_and_same_page_race();
 
     P(nvnDeviceFinalize)(&g_nvn_dev);
     mtl_drain();

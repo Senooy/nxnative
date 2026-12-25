@@ -83,6 +83,8 @@ nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_
     uint32_t st = PKG_RES_GUEST_RESIDENT | (tex_cf ? PKG_RES_GPU_RESIDENT : 0u) | (extra_flags & PKG_RES_PERMANENT);
     if (!plo || !phi || !tex_cf || !mcopy) st |= PKG_RES_PERMANENT;
 
+    static _Atomic uint64_t g_next_uid;
+    s->pub.uid = atomic_fetch_add_explicit(&g_next_uid, 1, memory_order_relaxed) + 1u;
     s->pub.punch_lo = plo;
     s->pub.punch_hi = phi;
     s->pub.pkg_base = pkg_base;
@@ -278,17 +280,24 @@ bool nvn_pkg_res_try_begin_resurrect(nvn_pkg_res_t *res) {
     }
 }
 
-void nvn_pkg_res_commit_resurrect_page(nvn_pkg_res_t *res) {
-    if (!res) return;
+int nvn_pkg_res_commit_resurrect_pages(nvn_pkg_res_t *res, uint32_t npages) {
+    if (!res) return 1;
+    if (!npages) npages = 1;
     pkg_res_slot_t *sl = slot_of(res);
-    uint32_t prev = atomic_fetch_sub_explicit(&sl->punched_pages, 1, memory_order_acq_rel);
+    uint32_t prev = atomic_fetch_sub_explicit(&sl->punched_pages, npages, memory_order_acq_rel);
     uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
     uint32_t next = s & ~PKG_RES_BUSY;
-    if (prev <= 1) {
+    int all_done = (prev <= npages);
+    if (all_done) {
         atomic_store_explicit(&sl->punched_pages, 0, memory_order_relaxed);
         next = (next & ~PKG_RES_GUEST_PUNCHED) | PKG_RES_GUEST_RESIDENT;
     }
     atomic_store_explicit(&res->state, next, memory_order_release);
+    return all_done;
+}
+
+void nvn_pkg_res_commit_resurrect_page(nvn_pkg_res_t *res) {
+    (void)nvn_pkg_res_commit_resurrect_pages(res, 1);
 }
 
 void nvn_pkg_res_abort_resurrect(nvn_pkg_res_t *res) {
