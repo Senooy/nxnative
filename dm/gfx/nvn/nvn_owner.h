@@ -103,6 +103,7 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // regis
                                                                         // live entry or a pin holds them or a lookup found them lately), goes in under k and is published under serial.
                                                                         // → what serial resolves to now: o, or the texture another thread registered under k first (o is then the caller's to retire)
 id own_alias_publish_ex(uint64_t serial, const alias_key *k, id o, uint8_t scratch_rt, uint32_t approx_bytes);   // own_alias_publish with optional small COMPRESSIBLE GPU-only scratch-RT tag & byte accounting
+id own_alias_publish_phys_ex(uint64_t serial, const alias_key *k, uint64_t phys_lo, id o, uint8_t scratch_rt, uint32_t approx_bytes);   // own_alias_publish_ex with optional contiguous host guest address for cross-pool alias/dead tracking
 void own_alias_set_scratch_budget(uint64_t cap_bytes, uint32_t idle_frames);   // configure working-set-aware scratch-RT grace cap (0 B / ALIAS_IDLE on < 6 GiB or under memory pressure)
 uint64_t own_alias_scratch_bytes(void);                                        // lock-free read of unheld tagged scratch-RT bytes currently in g_alias
 uint32_t own_alias_trim_scratch_locked(uint64_t target_bytes, uint64_t *bytes_freed);   // reclaim unheld tagged scratch-RT entries (caller holds g_smu; e.g. on mem_trim)
@@ -146,8 +147,9 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also);
 uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, uint64_t **serials, uint32_t *nserials);
 void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_key *k, id o));   // the entries that start at off in the pool (its cell of the index)
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o));
-typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at
+typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks, cross_taken, cross_dead; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at, cross-pool physical hits
 own_alias_stats own_alias_stats_locked(void);
+void own_alias_phys_diag_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint64_t *phys_entries, uint64_t *tu_total, uint64_t *tu_fresh_b, uint64_t *tu_same_stor_b, uint64_t *tu_no_writer_b, uint64_t *tu_over_b);
 // The entries only the sharing table keeps: no live or finalized serial, view or pin holds their texture (entry_holds, tex_object_pinned). Bytes count each backing once
 // (buffer-backed views take 0 extra bytes, heap-placed textures count each unique MTLHeap once, standalone/sparse textures count allocatedSize once); writable_bytes is the part
 // made to be drawn into or written by shaders, whose content the pool may not have; oldest_idle is the longest any of them has gone without a lookup, in submissions (issue #2629).

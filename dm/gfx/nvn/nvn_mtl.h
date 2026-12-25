@@ -17,6 +17,7 @@ void bf_want_note(const char *key);
 void mtl_pool_add(const void *mem, uint64_t size);
 void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags);
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
+void mtl_pool_addr_cand(const void *mem, uint64_t size, uint8_t kind);   // candidate range for lazy gmem_map admission (DM_NVN_GMEM_PRUNE)
 void mtl_pool_unaddress(const void *mem, uint64_t size);   // a virtual reservation is munmapped: drop stale addressed ranges before the OS reuses the VA
 void mtl_pool_del(const void *mem);
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd);   // in one step for every lookup (a sparse pool's runs, hle_nvn.c vrun_set)
@@ -86,6 +87,7 @@ void mtl_res_snapshot(mtl_res_count *out);
 // One submit: begin -> several operations -> commit (returns the fence value at which this submit completes)
 void mtl_prepare(void);                                // the first submission's prepare step (prewarm, pipeline prebuild): no GPU work, called outside the graphics gate
 void mtl_sub_alloc_q(int q);                           // DM_NVN_MTLQ2: select the Q1 (async-compute) or Q0 allocator pool for the next mtl_sub_begin
+int mtl_prepared_fast(void);                           // lock-free acquire-read once mtl_prepare() and stream switch initialization have completed
 void mtl_sub_begin(void);
 void mtl_sub_ready(uint64_t guest_ns);   // the guest ns the submission being encoded was ready to run: its submit, or a wait it held for passing (counter timestamps: sub_place)
 void mtl_queue_activate(uint64_t serial);              // submit lock held: restore this queue's persistent GPU state
