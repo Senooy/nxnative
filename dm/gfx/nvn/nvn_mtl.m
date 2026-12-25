@@ -24370,7 +24370,11 @@ static void arch_warm_queues_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         g_arch_warm_hi_q = dispatch_queue_create("dm.nvn.arch-warm-hi", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+#if TARGET_OS_IPHONE
         g_arch_warm_bg_q = dispatch_queue_create("dm.nvn.arch-warm-bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
+#else
+        g_arch_warm_bg_q = dispatch_queue_create("dm.nvn.arch-warm-bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+#endif
     });
 }
 static void arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
@@ -24402,23 +24406,30 @@ static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi) {
     dispatch_async(hi ? g_arch_warm_hi_q : g_arch_warm_bg_q, ^{ @autoreleasepool { arch_warm_one(a, c); } });
 }
 static void arch_warm_bg_all(int bundles_only) {
-    if (nvn_arch_trim_on() || g_pre_tool || !(g_arch_warm_comp ?: g_comp4) || atomic_load(&g_warm_stop)) return;
+    if (g_pre_tool || !(g_arch_warm_comp ?: g_comp4) || atomic_load(&g_warm_stop)) return;
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (nvn_arch_trim_on() && small_working_set(ws)) return;
+    int cap = nvn_arch_trim_on() ? ARCH_OPEN_CAP : INT_MAX;
+    int queued = 0;
     for (id<MTL4Archive> a in g_arch_bundles) {
+        if (queued >= cap) return;
         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
-        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 1);
+        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) { arch_warm_kick(a, c, 1); queued++; }
     }
     if (bundles_only) return;
 #if !TARGET_OS_IPHONE
-    // On macOS, proactively warm verified prewarm and device archives at background QoS (throttled I/O)
-    // so later area entries hit c->opened == 1 without stalling on convertBinaryArchives (~0.3 ms/MB, +0 MB VA).
-    // On iOS, warm lazily on demand to preserve RAM headroom.
-    for (id<MTL4Archive> a in g_prewarm_open) {
-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
-        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
-    }
+    // On macOS, proactively warm verified device archives first (where live session pipelines sit), then bundled prewarm archives,
+    // so startup and area entries hit c->opened == 1 without stalling on direct unopened lookups (~0.3 ms/MB, +0 MB VA).
+    // On iOS / <6 GB working sets, warm lazily on demand to preserve RAM headroom.
     for (id<MTL4Archive> a in g_arch_ixf) {
+        if (queued >= cap) return;
         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
-        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
+        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) { arch_warm_kick(a, c, 0); queued++; }
+    }
+    for (id<MTL4Archive> a in g_prewarm_open) {
+        if (queued >= cap) return;
+        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) { arch_warm_kick(a, c, 0); queued++; }
     }
 #endif
 }
@@ -27841,7 +27852,8 @@ static void warm_finish(void) {
     if (nvn_arch_trim_on() && !g_pre_tool) {
         os_unfair_lock_lock(&g_cv_desc_lock); [g_cv_desc_cache removeAllObjects]; g_cv_desc_cache = nil; os_unfair_lock_unlock(&g_cv_desc_lock);
         os_unfair_lock_lock(&g_meta_cv_lock); [g_meta_cv_cache removeAllObjects]; g_meta_cv_cache = nil; os_unfair_lock_unlock(&g_meta_cv_lock);
-        if (!atomic_load(&g_warm_bg)) arch_trim_cold(64, 30000000000ull);
+        uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+        if (!atomic_load(&g_warm_bg) && small_working_set(ws)) arch_trim_cold(64, 30000000000ull);
     }
     if (compile_only && !atomic_load(&g_warm_bg)) {
         // Flush any newly compiled or compacted periods synchronously and adopt the new archive files before frame 1
