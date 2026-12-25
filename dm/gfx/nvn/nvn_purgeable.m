@@ -1,8 +1,10 @@
 #import "nvn_purgeable.h"
+#include <TargetConditionals.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 static int sw_flag(const char *name, int def) {
     const char *e = getenv(name);
@@ -277,8 +279,12 @@ uint64_t nvn_purgeable_rh_idle_floor_bytes(void) {
             char *end = NULL;
             long long mb = strtoll(e, &end, 10);
             v = (!*end && mb >= 0 && (unsigned long long)mb <= (UINT64_MAX >> 20)) ? ((uint64_t)mb << 20) : UINT64_MAX;
+        } else if (nvn_purgeable_on()) {
+            uint64_t mem = 0; size_t ml = sizeof mem;
+            sysctlbyname("hw.memsize", &mem, &ml, NULL, 0);
+            v = (!TARGET_OS_IPHONE && mem >= (16ull << 30)) ? (256ull << 20) : (48ull << 20);
         } else {
-            v = nvn_purgeable_on() ? (48ull << 20) : UINT64_MAX;
+            v = UINT64_MAX;
         }
         atomic_store_explicit(&floor_b, v, memory_order_relaxed);
     }

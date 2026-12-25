@@ -400,6 +400,20 @@ void nvn_pkg_res_snapshot_release(nvn_pkg_res_t **arr, size_t n) {
     for (size_t i = 0; i < n; i++) nvn_pkg_res_release(arr[i]);
 }
 
+bool nvn_pkg_res_has_volatile_candidates(void) {
+    const uint32_t want = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT;
+    const uint32_t mask = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT | PKG_RES_GUEST_PUNCHED |
+                          PKG_RES_GPU_VOLATILE | PKG_RES_BUSY | PKG_RES_PERMANENT;
+    bool found = false;
+    pthread_mutex_lock(&g_pkg_res_mu);
+    for (size_t i = 0; i < g_ntab; i++) {
+        uint32_t s = atomic_load_explicit(&g_tab[i]->pub.state, memory_order_relaxed);
+        if ((s & mask) == want) { found = true; break; }
+    }
+    pthread_mutex_unlock(&g_pkg_res_mu);
+    return found;
+}
+
 void nvn_pkg_res_stats(uint64_t *live_count, uint64_t *punched_bytes, uint64_t *volatile_count) {
     uint64_t lc = 0, pb = 0, vc = 0;
     pthread_mutex_lock(&g_pkg_res_mu);

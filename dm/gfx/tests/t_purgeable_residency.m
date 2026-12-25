@@ -206,13 +206,22 @@ static void test_rh_volatile_and_empty(void) {
         t1 = nil;
     }
     CHECK("t1 deallocated and parked h1 into g_rh", w_t1 == nil);
+    // On >= 6 GiB zero-pressure Macs, freshly parked heaps stay NonVolatile for 2 s to avoid macOS purging hot frame-to-frame RTs;
+    // age past the 2 s grace window and sweep via rh_trim() to verify Volatile transition.
+    {
+        uint64_t now_v = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        os_unfair_lock_lock(&g_rh_lk);
+        for (unsigned i = 0; i < g_rh_n; i++) if ((__bridge id<MTLHeap>)g_rh[i].heap == h1) g_rh[i].t = now_v - 3000000000ull;
+        os_unfair_lock_unlock(&g_rh_lk);
+        rh_trim();
+    }
     uint8_t is_vol = 0; uint64_t df = 0;
     os_unfair_lock_lock(&g_rh_lk);
     for (unsigned i = 0; i < g_rh_n; i++) {
         if ((__bridge id<MTLHeap>)g_rh[i].heap == h1) { is_vol = g_rh[i].is_volatile; df = g_rh[i].done_fence; }
     }
     os_unfair_lock_unlock(&g_rh_lk);
-    CHECK("parked heap with done_fence <= g_done marked Volatile", is_vol == 1 && df <= atomic_load(&g_done));
+    CHECK("parked heap with done_fence <= g_done marked Volatile after idle grace", is_vol == 1 && df <= atomic_load(&g_done));
 
     // Pop via rh_heap -> restores NonVolatile cleanly.
     int reused = 0;
@@ -220,8 +229,15 @@ static void test_rh_volatile_and_empty(void) {
     CHECK("rh_heap popped Volatile heap and restored NonVolatile", reused == 1 && h_pop == h1);
     CHECK("restored heap is NonVolatile", [h_pop setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
 
-    // Park h_pop again, simulate OS purging (Empty), then pop via rh_heap: must discard empty heap & allocate fresh.
+    // Park h_pop again, age past idle grace to mark Volatile, simulate OS purging (Empty), then pop via rh_heap: must discard empty heap & allocate fresh.
     rh_wait(h_pop);
+    {
+        uint64_t now_v = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        os_unfair_lock_lock(&g_rh_lk);
+        for (unsigned i = 0; i < g_rh_n; i++) if ((__bridge id<MTLHeap>)g_rh[i].heap == h_pop) g_rh[i].t = now_v - 3000000000ull;
+        os_unfair_lock_unlock(&g_rh_lk);
+        rh_trim();
+    }
     id<MTLHeap> h_ref = h_pop;
     h_pop = nil;
     CHECK("simulated OS purge on parked heap", [h_ref setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile ||
@@ -244,7 +260,14 @@ static void test_rh_volatile_and_empty(void) {
     finish();
     mtl_drain(); defer_drain_wait(); res_commit();
 
-    // Verify t2 parked in g_rh (with has_tex==1 and is_volatile==1) or heap recycled cleanly.
+    // Verify t2 parked in g_rh (age past 2 s idle grace so rh_trim marks it Volatile), then verify Empty discard.
+    {
+        uint64_t now_v = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        os_unfair_lock_lock(&g_rh_lk);
+        for (unsigned i = 0; i < g_rh_n; i++) if (g_rh[i].has_tex && (__bridge id<MTLHeap>)g_rh[i].heap == h2) g_rh[i].t = now_v - 3000000000ull;
+        os_unfair_lock_unlock(&g_rh_lk);
+        rh_trim();
+    }
     int parked_both = 0;
     os_unfair_lock_lock(&g_rh_lk);
     for (unsigned i = 0; i < g_rh_n; i++) {

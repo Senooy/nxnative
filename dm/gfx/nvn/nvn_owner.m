@@ -5,7 +5,24 @@
 #include "nvn_tex.h"
 #include "../../host/dm.h"
 #include <mach/mach.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
+
+static _Atomic(Class) g_own_tex_cls[2];
+static inline int own_is_mtl_texture(__unsafe_unretained id o) {
+    if (!o) return 0;
+    Class c = object_getClass(o);
+    if (__builtin_expect(c == atomic_load_explicit(&g_own_tex_cls[0], memory_order_relaxed) ||
+                         c == atomic_load_explicit(&g_own_tex_cls[1], memory_order_relaxed), 1))
+        return 1;
+    if (![o conformsToProtocol:@protocol(MTLTexture)]) return 0;
+    Class exp = Nil;
+    if (!atomic_compare_exchange_strong_explicit(&g_own_tex_cls[0], &exp, c, memory_order_relaxed, memory_order_relaxed)) {
+        exp = Nil;
+        atomic_compare_exchange_strong_explicit(&g_own_tex_cls[1], &exp, c, memory_order_relaxed, memory_order_relaxed);
+    }
+    return 1;
+}
 
 #define ODIE(...) do { dm_log("[dm] [nvn-mtl] FATAL " __VA_ARGS__); abort(); } while (0)
 
@@ -179,7 +196,11 @@ static void count_one(nvn_hmap *m, const void *o, int d) {
 static void count_add(nvn_hmap *m, const void *o, int d) {
     count_one(m, o, d);
     id t = (__bridge id)o;
-    if (t && [t respondsToSelector:@selector(parentTexture)]) {
+    if (own_is_mtl_texture(t)) {
+        id<MTLTexture> root = (id<MTLTexture>)t;
+        for (id<MTLTexture> p = root.parentTexture; p; p = p.parentTexture) { root = p; count_one(m, (__bridge void *)p, d); }
+        if (root.buffer) count_one(m, (__bridge void *)root.buffer, d);
+    } else if (t && [t respondsToSelector:@selector(parentTexture)]) {
         id<MTLTexture> root = (id<MTLTexture>)t;
         for (id<MTLTexture> p = root.parentTexture; p; p = p.parentTexture) { root = p; count_one(m, (__bridge void *)p, d); }
         if ([root respondsToSelector:@selector(buffer)] && root.buffer) count_one(m, (__bridge void *)root.buffer, d);
@@ -228,9 +249,7 @@ static void alias_phys_index(const alias_key *k, uint64_t phys_lo, int add) {
     uint64_t end = phys_lo + (uint64_t)L.size, c1 = (end - 1) >> ALIAS_CELL;
     for (uint64_t c = phys_lo >> ALIAS_CELL; c <= c1; c++) {
         alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c);
-        uint32_t i = 0; if (v) for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
         if (add) {
-            if (v && i < v->n) continue;
             if (!v || v->n == v->cap) {
                 uint32_t cap = v ? v->cap * 2 : 4;
                 alias_phys_cell *nv = realloc(v, sizeof *nv + cap * sizeof nv->e[0]);
@@ -238,9 +257,12 @@ static void alias_phys_index(const alias_key *k, uint64_t phys_lo, int add) {
                 if (!v) nv->n = 0; nv->cap = cap; v = nv; nvn_hm_put(&g_alias_phys_cells, &c, v);
             }
             v->e[v->n].k = *k; v->e[v->n].lo = phys_lo; v->e[v->n++].end = end;
-        } else if (v && i < v->n) {
-            v->e[i] = v->e[--v->n];
-            if (!v->n) { nvn_hm_del(&g_alias_phys_cells, &c); free(v); }
+        } else if (v) {
+            uint32_t i = 0; for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
+            if (i < v->n) {
+                v->e[i] = v->e[--v->n];
+                if (!v->n) { nvn_hm_del(&g_alias_phys_cells, &c); free(v); }
+            }
         }
     }
 }
@@ -249,17 +271,18 @@ static void alias_index(const alias_key *k, int add) {
     int64_t end = k->off + (int64_t)L.size, c1 = (end > k->off ? end - 1 : k->off) >> ALIAS_CELL;
     for (int64_t c = k->off >> ALIAS_CELL; c <= c1; c++) {
         uint64_t ck[2] = {k->pool, (uint64_t)c}; alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
-        uint32_t i = 0; if (v) for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
         if (add) {
-            if (v && i < v->n) continue;
             if (!v || v->n == v->cap) {
                 uint32_t cap = v ? v->cap * 2 : 4; alias_cell *nv = realloc(v, sizeof *nv + cap * sizeof nv->e[0]); if (!nv) ODIE("no memory for the texture sharing cells (%zu bytes)", sizeof *nv + cap * sizeof nv->e[0]);
                 if (!v) nv->n = 0; nv->cap = cap; v = nv; nvn_hm_put(&g_alias_cells, ck, v);
             }
             v->e[v->n].k = *k; v->e[v->n++].end = end;
-        } else if (v && i < v->n) {
-            v->e[i] = v->e[--v->n];
-            if (!v->n) { nvn_hm_del(&g_alias_cells, ck); free(v); }
+        } else if (v) {
+            uint32_t i = 0; for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
+            if (i < v->n) {
+                v->e[i] = v->e[--v->n];
+                if (!v->n) { nvn_hm_del(&g_alias_cells, ck); free(v); }
+            }
         }
     }
 }
@@ -492,7 +515,7 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, uint
             g_alias_looks++;
             void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
             // Sibling textures placed in the same MTLHeap (image_texture resolution families, pair_texture MSAA pairs) share one backing allocation: evicting them frees 0 bytes.
-            if (same_heap && same_heap_kept < 32 && [(__bridge id)val conformsToProtocol:@protocol(MTLTexture)] && ((__bridge id<MTLTexture>)val).heap == same_heap) {
+            if (same_heap && same_heap_kept < 32 && own_is_mtl_texture((__bridge id)val) && ((__bridge id<MTLTexture>)val).heap == same_heap) {
                 same_heap_kept++;
                 continue;
             }
@@ -529,7 +552,7 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, uint
                     if ((mlo >> ALIAS_CELL) != c) continue;
                     g_alias_looks++;
                     void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
-                    if (same_heap && same_heap_kept < 32 && [(__bridge id)val conformsToProtocol:@protocol(MTLTexture)] && ((__bridge id<MTLTexture>)val).heap == same_heap) {
+                    if (same_heap && same_heap_kept < 32 && own_is_mtl_texture((__bridge id)val) && ((__bridge id<MTLTexture>)val).heap == same_heap) {
                         same_heap_kept++;
                         continue;
                     }
@@ -910,7 +933,10 @@ id own_alias_publish_retired(const alias_key *k, id o) {
 // pool, taken over, upgraded) no longer holds the storage's bytes, and neither does the view. The parent's place there is checked in the same hold of g_smu as the view's entry
 // changes, so no entry names a view whose parent had already gone. Publishing first and taking the entry back with serial_del when the parent turned out gone (as tex_mtl_ did)
 // let another thread resolve the view in between, and for a finalized serial left it in the ghost table for good: serial_del ends a live entry only, which is what a finalize wants.
-static id view_parent(id o) { return [o respondsToSelector:@selector(parentTexture)] ? ((id<MTLTexture>)o).parentTexture : nil; }
+static id view_parent(id o) {
+    if (own_is_mtl_texture(o)) return ((id<MTLTexture>)o).parentTexture;
+    return [o respondsToSelector:@selector(parentTexture)] ? ((id<MTLTexture>)o).parentTexture : nil;
+}
 static int view_kept(id o) { return own_keeps_locked(o); }   // a pinned or shared object keeps its view valid
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view) {
     os_unfair_lock_lock(&g_smu);

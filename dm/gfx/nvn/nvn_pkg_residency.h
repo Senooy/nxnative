@@ -82,6 +82,7 @@ void nvn_pkg_res_wait_idle(nvn_pkg_res_t *res);
 size_t nvn_pkg_res_snapshot(nvn_pkg_res_t **out, size_t max_out);
 nvn_pkg_res_t **nvn_pkg_res_snapshot_all(size_t *count_out);
 void nvn_pkg_res_snapshot_release(nvn_pkg_res_t **arr, size_t n);
+bool nvn_pkg_res_has_volatile_candidates(void);
 void nvn_pkg_res_stats(uint64_t *live_count, uint64_t *punched_bytes, uint64_t *volatile_count);
 
 #ifdef __cplusplus
