@@ -24,6 +24,7 @@ enum { RSLOT_FREE = 0, RSLOT_FILLING = 1, RSLOT_PENDING = 2, RSLOT_WORKING = 3, 
 typedef struct {
     _Atomic uint32_t status;
     uintptr_t page_addr;
+    size_t npages;
     int is_write;
     int result;
     semaphore_t done_sem;
@@ -37,6 +38,98 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static mach_timebase_info_data_t g_tb;
 
 static _Atomic uint64_t g_res_count, g_res_reads, g_res_writes, g_res_ticks;
+
+// Single-threaded worker-owned LRU cache of re-swizzled texture snapshots (capped at 32 MiB, auto-freed on 1 s idle
+// or as soon as a texture's punched pages all return). Eliminates O(N^2) repeated full-texture GPU readbacks when
+// multiple pages of the same texture fault sequentially or during a multi-thread fault storm.
+enum { SWZ_CACHE_SLOTS = 4, SWZ_CACHE_MAX_BYTES = 32u << 20 };
+typedef struct {
+    uint64_t uid;
+    uint64_t up_gen;
+    CFTypeRef tex_cf;
+    uintptr_t pkg_base;
+    size_t pkg_size;
+    uint8_t *swz;
+    uint64_t ll_mask;
+    uint8_t all_done;
+    uint64_t use_seq;
+} swz_cache_ent_t;
+static swz_cache_ent_t g_swz_cache[SWZ_CACHE_SLOTS];
+static size_t g_swz_cache_bytes;
+static uint64_t g_swz_cache_seq;
+
+static void swz_cache_drop_slot(int idx) {
+    if (g_swz_cache[idx].swz) {
+        free(g_swz_cache[idx].swz);
+        if (g_swz_cache_bytes >= g_swz_cache[idx].pkg_size) g_swz_cache_bytes -= g_swz_cache[idx].pkg_size;
+        else g_swz_cache_bytes = 0;
+    }
+    memset(&g_swz_cache[idx], 0, sizeof g_swz_cache[idx]);
+}
+
+static void swz_cache_clear_all(void) {
+    for (int i = 0; i < SWZ_CACHE_SLOTS; i++) swz_cache_drop_slot(i);
+}
+
+static void swz_cache_evict_uid(uint64_t uid) {
+    if (!uid) return;
+    for (int i = 0; i < SWZ_CACHE_SLOTS; i++) {
+        if (g_swz_cache[i].swz && g_swz_cache[i].uid == uid) swz_cache_drop_slot(i);
+    }
+}
+
+static int swz_cache_find(const nvn_pkg_res_t *res) {
+    for (int i = 0; i < SWZ_CACHE_SLOTS; i++) {
+        swz_cache_ent_t *e = &g_swz_cache[i];
+        if (e->swz && e->uid == res->uid && e->up_gen == res->up_gen &&
+            e->tex_cf == res->tex_cf && e->pkg_base == res->pkg_base && e->pkg_size == res->pkg_size) {
+            e->use_seq = ++g_swz_cache_seq;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int swz_cache_alloc(const nvn_pkg_res_t *res) {
+    if (res->pkg_size > SWZ_CACHE_MAX_BYTES) return -1;
+    // Evict stale entries for the same uid first (e.g. re-uploaded with a newer up_gen).
+    swz_cache_evict_uid(res->uid);
+    while (g_swz_cache_bytes + res->pkg_size > SWZ_CACHE_MAX_BYTES) {
+        int victim = -1;
+        for (int i = 0; i < SWZ_CACHE_SLOTS; i++) {
+            if (!g_swz_cache[i].swz) continue;
+            if (victim < 0 || g_swz_cache[i].use_seq < g_swz_cache[victim].use_seq) victim = i;
+        }
+        if (victim < 0) break;
+        swz_cache_drop_slot(victim);
+    }
+    int slot = -1;
+    for (int i = 0; i < SWZ_CACHE_SLOTS; i++) {
+        if (!g_swz_cache[i].swz) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < SWZ_CACHE_SLOTS; i++) {
+            if (g_swz_cache[i].use_seq < g_swz_cache[slot].use_seq) slot = i;
+        }
+        swz_cache_drop_slot(slot);
+    }
+    uint8_t *buf = calloc(1, res->pkg_size);
+    if (!buf) return -1;
+    g_swz_cache[slot] = (swz_cache_ent_t){
+        .uid = res->uid,
+        .up_gen = res->up_gen,
+        .tex_cf = res->tex_cf,
+        .pkg_base = res->pkg_base,
+        .pkg_size = res->pkg_size,
+        .swz = buf,
+        .ll_mask = 0,
+        .all_done = 0,
+        .use_seq = ++g_swz_cache_seq,
+    };
+    g_swz_cache_bytes += res->pkg_size;
+    return slot;
+}
 
 __attribute__((weak)) void crash_thread_init(void) {}
 __attribute__((weak)) int nvn_mtl_readback_tex_sync(CFTypeRef tex_cf, uint64_t up_gen, unsigned level, unsigned layer,
@@ -61,124 +154,180 @@ static int write_all_pwrite(int fd, const uint8_t *buf, size_t len, off_t off) {
     return 0;
 }
 
-static int resurrect_one_page(uintptr_t page_addr, int is_write) {
-    size_t pg = (size_t)getpagesize();
-    int want_prot = is_write ? (PROT_READ | PROT_WRITE) : PROT_READ;
-    nvn_pkg_res_t *res = nvn_pkg_res_find_and_retain(page_addr);
-    if (!res) {
-        // Pool/texture was concurrently finalized; restore access without GPU readback.
-        return mprotect((void *)page_addr, pg, want_prot) == 0 ? 0 : -1;
-    }
-    if (!nvn_pkg_res_try_begin_resurrect(res)) {
-        nvn_pkg_res_release(res);
-        return mprotect((void *)page_addr, pg, want_prot) == 0 ? 0 : -1;
-    }
-
-    int rc = -1;
+static int populate_swz_range(const nvn_pkg_res_t *res, uint8_t *swz, uint64_t *ll_mask, uint8_t *all_done,
+                              size_t off_lo, size_t off_hi) {
+    if (all_done && *all_done) return 1;
     CFTypeRef tex_cf = res->tex_cf;
     const nvn_pkg_res_meta_t *meta = (const nvn_pkg_res_meta_t *)res->tex_meta;
-    uintptr_t pkg_base = res->pkg_base;
-    size_t pkg_size = res->pkg_size;
     uint64_t up_gen = res->up_gen;
-
-    if (!tex_cf || !meta || !pkg_size || page_addr < pkg_base || page_addr + pg > pkg_base + pkg_size) {
-        nvn_pkg_res_abort_resurrect(res);
-        nvn_pkg_res_release(res);
-        return -1;
-    }
-
-    uint8_t *swz = calloc(1, pkg_size);
-    if (!swz) {
-        nvn_pkg_res_abort_resurrect(res);
-        nvn_pkg_res_release(res);
-        return -1;
-    }
-
-    size_t off_lo = (size_t)(page_addr - pkg_base);
-    size_t off_hi = off_lo + pg;
     unsigned levels = meta->d.levels ? meta->d.levels : 1u;
     unsigned layers = meta->L.layers ? meta->L.layers : 1u;
+    int can_mask = (ll_mask != NULL && (uint64_t)levels * (uint64_t)layers <= 64u);
+    int fill_all = (!can_mask && all_done != NULL);
     int is3d = meta->d.target == 2;
     int one_d = meta->d.target == 0 || meta->d.target == 3;
     int bw_px = 1, bh_px = 1;
     nvn_fmt_bpb(meta->d.format, &bw_px, &bh_px);
 
-    int rb_ok = 1;
-    for (unsigned layer = 0; layer < layers && rb_ok; layer++) {
-        for (unsigned level = 0; level < levels && rb_ok; level++) {
+    for (unsigned layer = 0; layer < layers; layer++) {
+        for (unsigned level = 0; level < levels; level++) {
+            unsigned bit_idx = layer * levels + level;
+            if (can_mask && (*ll_mask & (1ull << bit_idx))) continue;
             uint32_t row_bytes = 0, rows = 0, slices = 0, bpb = 0;
             uint64_t base = 0;
             unsigned th = 0, td = 0;
             if (nvn_deswizzle_geom(&meta->d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) {
-                rb_ok = 0;
-                break;
+                return 0;
             }
-            uint32_t lb = nvn_tex_level_gobs(&meta->d, level) * 64u;
-            if (lb < row_bytes) lb = row_bytes;
-            uint32_t bh = 1u << th, bd = 1u << td;
-            uint64_t block = 512ull * bh * bd;
-            uint64_t gobs_x = (lb + 63u) >> 6;
-            uint64_t blocks_y = ((uint64_t)rows + 8u * bh - 1u) >> (3 + th);
-            uint64_t blocks_z = ((uint64_t)slices + bd - 1u) >> td;
-            uint64_t swz_bytes = gobs_x * blocks_y * blocks_z * block;
-            if (base >= off_hi || base + swz_bytes <= off_lo) continue;
+            if (!fill_all) {
+                uint32_t lb = nvn_tex_level_gobs(&meta->d, level) * 64u;
+                if (lb < row_bytes) lb = row_bytes;
+                uint32_t bh = 1u << th, bd = 1u << td;
+                uint64_t block = 512ull * bh * bd;
+                uint64_t gobs_x = (lb + 63u) >> 6;
+                uint64_t blocks_y = ((uint64_t)rows + 8u * bh - 1u) >> (3 + th);
+                uint64_t blocks_z = ((uint64_t)slices + bd - 1u) >> td;
+                uint64_t swz_bytes = gobs_x * blocks_y * blocks_z * block;
+                if (base >= off_hi || base + swz_bytes <= off_lo) continue;
+            }
 
             uint32_t w = level < 32 && (meta->d.width >> level) ? (meta->d.width >> level) : 1u;
             uint32_t h = one_d ? 1u : (level < 32 && (meta->d.height >> level) ? (meta->d.height >> level) : 1u);
             size_t pitch = row_bytes;
             size_t lin_bytes = (size_t)slices * rows * pitch;
             uint8_t *lin = malloc(lin_bytes ? lin_bytes : 16);
-            if (!lin) { rb_ok = 0; break; }
+            if (!lin) return 0;
             if (nvn_mtl_readback_tex_sync(tex_cf, up_gen, level, is3d ? 0 : layer,
                                           w, h, slices, pitch, rows, (uint32_t)bh_px, lin, lin_bytes) != 0) {
                 free(lin);
-                rb_ok = 0;
-                break;
+                return 0;
             }
             if (nvn_swizzle(&meta->d, level, layer, lin, pitch, swz) != 0) {
                 free(lin);
-                rb_ok = 0;
-                break;
+                return 0;
             }
             free(lin);
+            if (can_mask) *ll_mask |= (1ull << bit_idx);
         }
     }
+    if (fill_all && all_done) *all_done = 1;
+    return 1;
+}
 
-    if (rb_ok) {
-        int fd = -1;
-        off_t foff = 0;
-        if (dm_guest_file_backing(page_addr, &fd, &foff)) {
-            if (write_all_pwrite(fd, swz + off_lo, pg, foff) == 0 &&
-                mprotect((void *)page_addr, pg, want_prot) == 0) {
-                rc = 0;
-            }
+static int map_swz_pages(uintptr_t cur_addr, const uint8_t *src, size_t nbytes, size_t pg, int want_prot) {
+    int fd = -1;
+    off_t foff = 0;
+    if (dm_guest_file_backing(cur_addr, &fd, &foff)) {
+        for (size_t off = 0; off < nbytes; off += pg) {
+            if (!dm_guest_file_backing(cur_addr + off, &fd, &foff)) return -1;
+            if (write_all_pwrite(fd, src + off, pg, foff) != 0) return -1;
+        }
+        return mprotect((void *)cur_addr, nbytes, want_prot) == 0 ? 0 : -1;
+    }
+    void *stage = mmap(NULL, nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (stage == MAP_FAILED) return -1;
+    memcpy(stage, src, nbytes);
+    int rc = -1;
+    if (mprotect(stage, nbytes, want_prot) == 0) {
+        mach_vm_address_t dst = (mach_vm_address_t)cur_addr;
+        vm_prot_t cur_prot = 0, max_prot = 0;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, nbytes, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                         mach_task_self(), (mach_vm_address_t)stage,
+                                         FALSE, &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
+        if (kr == KERN_SUCCESS) rc = 0;
+        else LOG("[RED] nvn_resurrect: mach_vm_remap(%p, %zu) failed kr=%d", (void *)cur_addr, nbytes, kr);
+    }
+    munmap(stage, nbytes);
+    return rc;
+}
+
+static int resurrect_chunk_for_res(nvn_pkg_res_t *res, uintptr_t cur_addr, size_t chunk_pages, int want_prot) {
+    size_t pg = (size_t)getpagesize();
+    size_t chunk_bytes = chunk_pages * pg;
+    if (!nvn_pkg_res_try_begin_resurrect(res)) {
+        return mprotect((void *)cur_addr, chunk_bytes, want_prot) == 0 ? 0 : -1;
+    }
+
+    uintptr_t pkg_base = res->pkg_base;
+    size_t pkg_size = res->pkg_size;
+    if (!res->tex_cf || !res->tex_meta || !pkg_size ||
+        cur_addr < pkg_base || cur_addr + chunk_bytes > pkg_base + pkg_size) {
+        nvn_pkg_res_abort_resurrect(res);
+        return -1;
+    }
+
+    int slot = swz_cache_find(res);
+    int cached = (slot >= 0);
+    uint8_t *swz = NULL;
+    uint64_t *ll_mask = NULL;
+    uint8_t *all_done = NULL;
+    if (cached) {
+        swz = g_swz_cache[slot].swz;
+        ll_mask = &g_swz_cache[slot].ll_mask;
+        all_done = &g_swz_cache[slot].all_done;
+    } else {
+        slot = swz_cache_alloc(res);
+        if (slot >= 0) {
+            cached = 1;
+            swz = g_swz_cache[slot].swz;
+            ll_mask = &g_swz_cache[slot].ll_mask;
+            all_done = &g_swz_cache[slot].all_done;
         } else {
-            void *stage = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            if (stage != MAP_FAILED) {
-                memcpy(stage, swz + off_lo, pg);
-                if (mprotect(stage, pg, want_prot) == 0) {
-                    mach_vm_address_t dst = (mach_vm_address_t)page_addr;
-                    vm_prot_t cur_prot = 0, max_prot = 0;
-                    kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, pg, 0,
-                                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                                     mach_task_self(), (mach_vm_address_t)stage,
-                                                     FALSE, &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
-                    if (kr == KERN_SUCCESS) rc = 0;
-                    else LOG("[RED] nvn_resurrect: mach_vm_remap(%p) failed kr=%d", (void *)page_addr, kr);
-                }
-                munmap(stage, pg);
-            }
+            swz = calloc(1, pkg_size);
         }
     }
+    if (!swz) {
+        nvn_pkg_res_abort_resurrect(res);
+        return -1;
+    }
 
-    free(swz);
+    size_t off_lo = (size_t)(cur_addr - pkg_base);
+    size_t off_hi = off_lo + chunk_bytes;
+    int rc = -1;
+    if (populate_swz_range(res, swz, ll_mask, all_done, off_lo, off_hi)) {
+        rc = map_swz_pages(cur_addr, swz + off_lo, chunk_bytes, pg, want_prot);
+    } else if (cached) {
+        swz_cache_drop_slot(slot);
+        cached = 0;
+        swz = NULL;
+    }
+
+    if (!cached && swz) free(swz);
     if (rc == 0) {
-        nvn_pkg_res_commit_resurrect_page(res);
+        if (nvn_pkg_res_commit_resurrect_pages(res, (uint32_t)chunk_pages)) {
+            swz_cache_evict_uid(res->uid);
+        }
     } else {
         nvn_pkg_res_abort_resurrect(res);
     }
-    nvn_pkg_res_release(res);
     return rc;
+}
+
+// Returns number of pages successfully resurrected [0..npages].
+static int resurrect_pages_batch(uintptr_t page_addr, size_t npages, int is_write) {
+    size_t pg = (size_t)getpagesize();
+    int want_prot = is_write ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    size_t done = 0;
+    while (done < npages) {
+        uintptr_t cur = page_addr + done * pg;
+        nvn_pkg_res_t *res = nvn_pkg_res_find_and_retain(cur);
+        if (!res) {
+            // Pool/texture was concurrently finalized; restore access without GPU readback.
+            if (mprotect((void *)cur, pg, want_prot) != 0) break;
+            done++;
+            continue;
+        }
+        size_t max_in_res = (res->punch_hi > cur) ? (size_t)((res->punch_hi - cur) / pg) : 1u;
+        size_t chunk = npages - done;
+        if (chunk > max_in_res) chunk = max_in_res;
+        if (chunk == 0) chunk = 1;
+        int rc = resurrect_chunk_for_res(res, cur, chunk, want_prot);
+        nvn_pkg_res_release(res);
+        if (rc != 0) break;
+        done += chunk;
+    }
+    return (int)done;
 }
 
 static void *nvn_resurrect_worker(void *arg) {
@@ -186,7 +335,17 @@ static void *nvn_resurrect_worker(void *arg) {
     pthread_setname_np("dm-nvn-resurrect");
     crash_thread_init();
     for (;;) {
-        kern_return_t kr = semaphore_wait(g_work_sem);
+        kern_return_t kr;
+        if (g_swz_cache_bytes > 0) {
+            mach_timespec_t ts = { .tv_sec = 1, .tv_nsec = 0 };
+            kr = semaphore_timedwait(g_work_sem, ts);
+            if (kr == KERN_OPERATION_TIMED_OUT) {
+                swz_cache_clear_all();
+                continue;
+            }
+        } else {
+            kr = semaphore_wait(g_work_sem);
+        }
         if (kr == KERN_ABORTED) continue;
         if (kr != KERN_SUCCESS) break;
 
@@ -206,19 +365,22 @@ static void *nvn_resurrect_worker(void *arg) {
 
         uint64_t t0 = mach_absolute_time();
         uintptr_t pg_addr = g_slots[picked].page_addr;
+        size_t npages = g_slots[picked].npages;
         int is_write = g_slots[picked].is_write;
-        int res = resurrect_one_page(pg_addr, is_write);
+        int done = resurrect_pages_batch(pg_addr, npages, is_write);
         uint64_t dt = mach_absolute_time() - t0;
 
-        atomic_fetch_add_explicit(&g_res_count, 1, memory_order_relaxed);
-        if (is_write) atomic_fetch_add_explicit(&g_res_writes, 1, memory_order_relaxed);
-        else atomic_fetch_add_explicit(&g_res_reads, 1, memory_order_relaxed);
+        uint64_t cnt = done > 0 ? (uint64_t)done : 1u;
+        atomic_fetch_add_explicit(&g_res_count, cnt, memory_order_relaxed);
+        if (is_write) atomic_fetch_add_explicit(&g_res_writes, cnt, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&g_res_reads, cnt, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_res_ticks, dt, memory_order_relaxed);
 
-        g_slots[picked].result = res;
+        g_slots[picked].result = done;
         atomic_store_explicit(&g_slots[picked].status, RSLOT_DONE, memory_order_release);
         semaphore_signal(g_slots[picked].done_sem);
     }
+    swz_cache_clear_all();
     return NULL;
 }
 
@@ -248,8 +410,8 @@ void nvn_resurrect_ensure_started(void) {
     pthread_once(&g_init_once, init_worker_once);
 }
 
-int nvn_resurrect_from_fault(uintptr_t page_addr, int is_write) {
-    if (!atomic_load_explicit(&g_started, memory_order_acquire)) return -1;
+int nvn_resurrect_pages_from_fault(uintptr_t page_addr, size_t npages, int is_write) {
+    if (!atomic_load_explicit(&g_started, memory_order_acquire) || !npages) return -1;
     int idx = -1;
     for (;;) {
         uint32_t start = atomic_fetch_add_explicit(&g_rr, 1, memory_order_relaxed);
@@ -266,8 +428,9 @@ int nvn_resurrect_from_fault(uintptr_t page_addr, int is_write) {
         sched_yield();
     }
     g_slots[idx].page_addr = page_addr;
+    g_slots[idx].npages = npages;
     g_slots[idx].is_write = is_write;
-    g_slots[idx].result = -1;
+    g_slots[idx].result = 0;
     atomic_store_explicit(&g_slots[idx].status, RSLOT_PENDING, memory_order_release);
     semaphore_signal(g_work_sem);
     for (;;) {
@@ -278,9 +441,13 @@ int nvn_resurrect_from_fault(uintptr_t page_addr, int is_write) {
             return -1;
         }
     }
-    int res = g_slots[idx].result;
+    int done = g_slots[idx].result;
     atomic_store_explicit(&g_slots[idx].status, RSLOT_FREE, memory_order_release);
-    return res;
+    return done;
+}
+
+int nvn_resurrect_from_fault(uintptr_t page_addr, int is_write) {
+    return nvn_resurrect_pages_from_fault(page_addr, 1u, is_write) == 1 ? 0 : -1;
 }
 
 void nvn_resurrect_stats(uint64_t *count, uint64_t *read_faults, uint64_t *write_faults, uint64_t *ns_total) {
@@ -300,4 +467,5 @@ static int punch_and_start(uintptr_t lo, size_t len) {
 
 __attribute__((constructor)) static void resurrect_hooks_reg(void) {
     nvn_dirty_set_resurrect_hooks(nvn_resurrect_from_fault, punch_and_start);
+    nvn_dirty_set_resurrect_range_hook(nvn_resurrect_pages_from_fault);
 }
