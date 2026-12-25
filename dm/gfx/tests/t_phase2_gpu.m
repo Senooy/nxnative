@@ -988,6 +988,27 @@ int main(void) { @autoreleasepool {
         settle_all();
     }
 
+    // -------------------------------------------------------------------------
+    // 8. ab_scope_ok cross-segment (sub_cut / cb_commit) invalidation
+    // -------------------------------------------------------------------------
+    {
+        NvShader *sh = [NvShader new];
+        sh->ab_pass = g_pass.serial;
+        sh->ab_epoch = g_arena_epoch;
+        sh->ab_cbgen = g_cbgen + 1;
+        CHECK(ab_scope_ok(sh, 0) == 1, "8a: ab_scope_ok accepts same-pass block in current segment");
+        g_pass.serial++;
+        CHECK(ab_scope_ok(sh, 0) == 1, "8b: ab_scope_ok reuses block across render passes within same segment");
+        g_cbgen++;
+        CHECK(ab_scope_ok(sh, 0) == 0, "8c: ab_scope_ok invalidates cached block after sub_cut/cb_commit (g_cbgen++)");
+        sh->ab_pass = g_pass.serial;
+        CHECK(ab_scope_ok(sh, 0) == 0, "8d: ab_scope_ok rejects stale g_cbgen even if ab_pass matches");
+        sh->ab_cbgen = g_cbgen + 1;
+        sh->ab_epoch = 0;   // pass_only (e.g., NVN_RB_GMEM_LOG taken or same-pass feedback)
+        g_pass.serial++;
+        CHECK(ab_scope_ok(sh, 0) == 0, "8e: pass_only (ab_epoch == 0) does not cross render passes");
+    }
+
     mtl_sub_commit(); mtl_drain();
     free(gpu_mem); free(cpu_mem);
     printf("== t_phase2_gpu: %d checks, %d failed ==\n", checks, failed);
