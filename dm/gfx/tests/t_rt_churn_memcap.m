@@ -95,8 +95,8 @@ int main(void) { @autoreleasepool {
     CHECK(rh_new_heap_size(4u << 20, 1, ws_5g) == (4u << 20) &&
           rh_new_heap_size(16u << 20, 1, ws_5g) == (16u << 20),
           "small_working_set adds 0 B extra heap slack");
-    CHECK(up_idle_default_ms(ws_5g) == 2000ull && up_idle_default_ms(ws_12g) == 0ull,
-          "small_working_set enables 2000 ms idle upload-staging trim");
+    CHECK(up_idle_default_ms(ws_5g) == 2000ull && up_idle_default_ms(ws_12g) == 2000ull,
+          "upload-staging idle trim defaults to 2000 ms across working sets");
     CHECK(res_budget_pressure(2ull << 30, ws_5g) == 0 &&
           res_budget_pressure((ws_5g * 85) / 100, ws_5g) >= 1 &&
           res_budget_pressure((ws_5g * 95) / 100, ws_5g) >= 2,

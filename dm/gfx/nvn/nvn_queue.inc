@@ -292,6 +292,18 @@ static void nq_cost_end(nq_cost c) {
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
 }
+static void nq_collect_rest_locked(nq_queue *q, uint64_t frame, uint64_t *rest, int *nrest, int cap) {
+    *nrest = 0;
+    for (nq_job *rj = q->first; rj && *nrest < cap; rj = rj->next) {
+        if (rj->frame != frame) break;
+        int stop = 0;
+        for (nq_node *rn = rj->first; rn && *nrest < cap; rn = rn->next) {
+            if (rn->kind == NQ_COMMANDS) rest[(*nrest)++] = (uintptr_t)rn->bytes;
+            else if (rn->kind != NQ_FENCE) { stop = 1; break; }
+        }
+        if (stop || rj->open) break;
+    }
+}
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
@@ -415,7 +427,11 @@ static void *nq_worker(void *unused) {
                 uint64_t pre[2]={q->q2_need[0],q->q2_need[1]};
                 if(q->qf[1] && (n->bar_any || n->signal_count) && q->qf[1]>pre[1]) pre[1]=q->qf[1];
                 mtl_sub_preneed(pre);
-                mtl_exec_rest(NULL,0);
+                uint64_t rest[16]; int nrest = 0;
+                pthread_mutex_lock(&nq_mu);
+                nq_collect_rest_locked(q, frame, rest, &nrest, 16);
+                pthread_mutex_unlock(&nq_mu);
+                mtl_exec_rest(rest, nrest);
                 unsigned sub_cls=n->cls_any, sub_worked=n->worked, sub_bar_any=n->bar_any, sub_bar_tail=n->bar_tail;
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
@@ -425,19 +441,33 @@ static void *nq_worker(void *unused) {
                     nq_node *nx = NULL;
                     pthread_mutex_lock(&nq_mu);
                     int fenced = 0;
-                    while (q->first && !q->first->first && !q->first->open) {
-                        nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
-                        if (ej->receipt->fenced) fenced = 1;
-                        ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
-                    }
-                    int other_ready = 0;
-                    for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
-                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
-                        nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
-                        nx->next = NULL; b_tail->next = nx; b_tail = nx;
+                    for (;;) {
+                        while (q->first && !q->first->first && !q->first->open) {
+                            nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
+                            if (ej->receipt->fenced) fenced = 1;
+                            ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
+                        }
+                        int other_ready = 0;
+                        for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
+                        if (fenced || nq_test_held || other_ready || !q->first || !q->first->first || q->first->frame != frame) break;
+                        nq_node *cand = q->first->first;
+                        if (cand->kind == NQ_FENCE) {
+                            q->first->first = cand->next; if (!q->first->first) q->first->last = NULL;
+                            cand->next = NULL; b_tail->next = cand; b_tail = cand;
+                            break;
+                        }
+                        if (cand->kind == NQ_COMMANDS) {
+                            if (sub_cls && cand->cls_any && nq_q2_async(q) && mtl_q2_on() &&
+                                ((cand->cls_any == (1u << NQC_COMPUTE)) != (sub_cls == (1u << NQC_COMPUTE)))) break;
+                            nx = cand; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
+                            nx->next = NULL; b_tail->next = nx; b_tail = nx;
+                            nq_collect_rest_locked(q, frame, rest, &nrest, 16);
+                        }
+                        break;
                     }
                     pthread_mutex_unlock(&nq_mu);
                     if (!nx) break;
+                    mtl_exec_rest(rest, nrest);
                     mtl_sub_coalesce_step();
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
                     if (nx->bar_tail || (sub_worked && nx->bar_any)) sub_bar_tail = 1;
@@ -445,6 +475,7 @@ static void *nq_worker(void *unused) {
                     if ((nx->bar_any || nx->signal_count) && q->qf[1] > pre[1]) { pre[1] = q->qf[1]; mtl_sub_preneed(pre); }
                     cur = nx;
                 }
+                mtl_exec_rest(NULL, 0);
                 int want_b = sub_cls == (1u << NQC_COMPUTE) && nq_q2_async(q);
                 uint64_t nd[2] = {q->q2_need[0], q->q2_need[1]}; unsigned chk = 0;
                 if ((mtl_q2_waitall() & 4) && want_b && mtl_q2_on()) {
@@ -490,6 +521,7 @@ static void *nq_worker(void *unused) {
             nx = cur->next;
             if(cur->pending_wait) atomic_fetch_sub_explicit(&nq_pending_events,1,memory_order_release);
             if(cur->wreceipt) { nq_publish_q(cur->wreceipt,q); nq_put(cur->wreceipt); cur->wreceipt=NULL; }
+            if(cur->kind==NQ_FENCE && cur->receipt) nq_publish_q(cur->receipt,q);
             if(fence) { uint64_t eqf[2]; nq_queue_qf(q,eqf); for(unsigned i=0;i<cur->signal_count;i++) nq_event_issued(cur->signals[i].event,fence,eqf,cur->signals[i].mode,cur->signals[i].value); }
             if(cur->receipt) nq_put(cur->receipt);
             if(cur->next_receipt) nq_put(cur->next_receipt);
@@ -864,17 +896,33 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
 static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); }
 // Publish the job before copying so the worker can replay closed nodes while
 // the game thread still owns the recording and copies its remaining commands.
+static int nq_submit_lockless_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("DM_NVN_SUBMIT_LOCKLESS");
+        v = !(e && !strcmp(e, "0"));
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
+}
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     if (atomic_load_explicit(&nq_pending_events, memory_order_acquire)) j->waits = 1;   // an unresolved WaitEvent / GL sync ahead lets CPU/GL write uniforms before signaling
-    // No scheduler lock while copying descriptors or resolving shader libraries.
-    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
-    int stream=mtl_sub_stream_on();
+    // Once mtl_prepare() has completed and streaming is active, submitting does not wait on g_sub_mu (held by nq_worker during replay).
+    int have_lock = 0, stream = 0;
+    if (nq_submit_lockless_on() && mtl_prepared_fast()) stream = mtl_sub_stream_on();
+    if (!stream) {
+        dm_host_mutex_lock(&g_sub_mu); have_lock = 1;
+        dm_host_work++; mtl_prepare(); dm_host_work--;
+        stream = mtl_sub_stream_on();
+    }
+    void *pool=objc_autoreleasePoolPush(); nq_cost cost=nq_cost_begin();
     if(stream) {
         j->open=1;
         pthread_mutex_lock(&nq_mu); nq_queue *nq=nq_get(q); j->cs=&nq->cs; nq_enqueue(nq,j); pthread_mutex_unlock(&nq_mu);
-        pthread_mutex_unlock(&g_sub_mu);
+        if(have_lock) pthread_mutex_unlock(&g_sub_mu);
     } else {
         pthread_mutex_lock(&nq_mu); j->cs=&nq_get(q)->cs; pthread_mutex_unlock(&nq_mu);
     }
@@ -885,7 +933,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     if(stream) { j->open=0; pthread_cond_broadcast(&nq_cv); }
     else nq_enqueue(nq_get(q),j);
     pthread_mutex_unlock(&nq_mu);
-    if(!stream) pthread_mutex_unlock(&g_sub_mu);
+    if(!stream && have_lock) pthread_mutex_unlock(&g_sub_mu);
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
 // Only replay turns it into a physical display ticket; present never waits on the guest thread.

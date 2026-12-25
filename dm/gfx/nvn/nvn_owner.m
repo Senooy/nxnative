@@ -216,6 +216,34 @@ static _Atomic uint32_t g_alias_n;
 typedef struct { alias_key k; int64_t end; } alias_ent;
 typedef struct { uint32_t n, cap; alias_ent e[]; } alias_cell;
 static nvn_hmap g_alias_cells = {.klen = 16};
+typedef struct { alias_key k; uint64_t lo, end; } alias_phys_ent;
+typedef struct { uint32_t n, cap; alias_phys_ent e[]; } alias_phys_cell;
+static nvn_hmap g_alias_phys = {.klen = sizeof(alias_key)};
+static nvn_hmap g_alias_phys_cells = {.klen = sizeof(uint64_t)};
+static uint64_t g_alias_cross_taken, g_alias_cross_dead;
+static void alias_phys_index(const alias_key *k, uint64_t phys_lo, int add) {
+    if (!phys_lo) return;
+    nvn_texlayout L; nvn_tex_layout(&k->d, &L);
+    if (!L.size || phys_lo > UINT64_MAX - L.size) return;
+    uint64_t end = phys_lo + (uint64_t)L.size, c1 = (end - 1) >> ALIAS_CELL;
+    for (uint64_t c = phys_lo >> ALIAS_CELL; c <= c1; c++) {
+        alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c);
+        uint32_t i = 0; if (v) for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
+        if (add) {
+            if (v && i < v->n) continue;
+            if (!v || v->n == v->cap) {
+                uint32_t cap = v ? v->cap * 2 : 4;
+                alias_phys_cell *nv = realloc(v, sizeof *nv + cap * sizeof nv->e[0]);
+                if (!nv) ODIE("no memory for the texture physical sharing cells (%zu bytes)", sizeof *nv + cap * sizeof nv->e[0]);
+                if (!v) nv->n = 0; nv->cap = cap; v = nv; nvn_hm_put(&g_alias_phys_cells, &c, v);
+            }
+            v->e[v->n].k = *k; v->e[v->n].lo = phys_lo; v->e[v->n++].end = end;
+        } else if (v && i < v->n) {
+            v->e[i] = v->e[--v->n];
+            if (!v->n) { nvn_hm_del(&g_alias_phys_cells, &c); free(v); }
+        }
+    }
+}
 static void alias_index(const alias_key *k, int add) {
     nvn_texlayout L; nvn_tex_layout(&k->d, &L);
     int64_t end = k->off + (int64_t)L.size, c1 = (end > k->off ? end - 1 : k->off) >> ALIAS_CELL;
@@ -357,7 +385,10 @@ static int alias_del(const alias_key *k) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
     atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed);
-    alias_index(k, 0); alias_pool_del(k); nvn_hm_del(&g_alias_seen, k);
+    alias_index(k, 0);
+    uint64_t phys_lo = g_alias_phys.n ? (uint64_t)(uintptr_t)nvn_hm_del(&g_alias_phys, k) : 0;
+    if (phys_lo) alias_phys_index(k, phys_lo, 0);
+    alias_pool_del(k); nvn_hm_del(&g_alias_seen, k);
     scratch_del_obj(old);
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
@@ -365,10 +396,12 @@ static int alias_del(const alias_key *k) {
     own_hook_drop(o, 0);
     return 1;
 }
-static void alias_put_ex(const alias_key *k, id o, uint64_t frame, uint64_t seen, uint8_t scratch_rt, uint32_t approx_bytes) {   // an entry k had is retired first: replaced in the map alone, it stayed in g_alias_set and was released at once
+static void alias_put_ex(const alias_key *k, uint64_t phys_lo, id o, uint64_t frame, uint64_t seen, uint8_t scratch_rt, uint32_t approx_bytes) {   // an entry k had is retired first: replaced in the map alone, it stayed in g_alias_set and was released at once
     if (nvn_hm_get(&g_alias, k)) alias_del(k);
     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
-    hm_put_id(&g_alias, k, o); atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1); alias_pool_add(k); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, frame, seen);
+    hm_put_id(&g_alias, k, o); atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1);
+    if (phys_lo) { nvn_hm_put(&g_alias_phys, k, (void *)(uintptr_t)phys_lo); alias_phys_index(k, phys_lo, 1); }
+    alias_pool_add(k); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, frame, seen);
     if (scratch_rt && approx_bytes) {
         uintptr_t ok = (uintptr_t)(__bridge const void *)o;
         if (!nvn_hm_get(&g_alias_scratch, &ok)) {
@@ -377,7 +410,7 @@ static void alias_put_ex(const alias_key *k, id o, uint64_t frame, uint64_t seen
         }
     }
 }
-static void alias_put(const alias_key *k, id o, uint64_t frame, uint64_t seen) { alias_put_ex(k, o, frame, seen, 0, 0); }
+static void alias_put(const alias_key *k, id o, uint64_t frame, uint64_t seen) { alias_put_ex(k, 0, o, frame, seen, 0, 0); }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { os_unfair_lock_lock(&g_smu); id o = hm_get_id(&g_alias, k); os_unfair_lock_unlock(&g_smu); return o; }
 int own_alias_has_any_locked(const alias_key *k, const uint8_t *twins) {
@@ -436,7 +469,7 @@ static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint6
 // copy nothing can name again. Any finalized (ghost) serial entries naming the evicted textures (or views of them) go too (drop_entries_naming_locked, each emitting own_note(serial))
 // so the evicted textures are retired once the in-flight submission completes instead of staying pinned in g_retire_wait, and ser_sync/pool_walk invalidate only those IDs without
 // dropping unrelated retired views. Caller holds g_smu
-static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, const alias_key *skip_key, int skip_buf_treg, id<MTLHeap> same_heap, uint64_t frame, uint64_t sub) {
+static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, uint64_t phys_lo, const alias_key *skip_key, int skip_buf_treg, id<MTLHeap> same_heap, uint64_t frame, uint64_t sub) {
     if (!g_alias.n || hi <= lo) return 0;
     uint64_t scap = atomic_load_explicit(&g_alias_scratch_cap, memory_order_relaxed);
     uint32_t sidle = atomic_load_explicit(&g_alias_scratch_idle, memory_order_relaxed);
@@ -445,7 +478,7 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
     if (scap > 0 && sidle > ALIAS_IDLE && g_alias_scratch.n != 0 && g_alias_unheld_scratch_bytes > scap)
         own_alias_trim_scratch_locked((scap * 3) / 4, NULL);
     int scratch_grace = scap > 0 && sidle > ALIAS_IDLE && g_alias_scratch.n != 0 && g_alias_unheld_scratch_bytes <= scap;
-    uint32_t n = 0, cap = 16, same_heap_kept = 0; alias_key stack_ks[16], *ks = stack_ks;
+    uint32_t n = 0, cap = 16, same_heap_kept = 0, cross_n = 0; alias_key stack_ks[16], *ks = stack_ks;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {   // the entries whose storage reaches into this one's cells (alias_index)
         uint64_t ck[2] = {pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
         for (uint32_t i = 0; v && i < v->n; i++) {
@@ -483,6 +516,42 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
             ks[n++] = *k;
         }
     }
+    if (phys_lo && g_alias_phys_cells.n && (!skip_key || skip_key->d.target != NVN_TEXTURE_TARGET_BUFFER)) {
+        uint64_t span = (uint64_t)(hi - lo);
+        if (phys_lo <= UINT64_MAX - span) {
+            uint64_t phys_hi = phys_lo + span;
+            for (uint64_t c = phys_lo >> ALIAS_CELL; c <= (phys_hi - 1) >> ALIAS_CELL; c++) {
+                const alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c);
+                for (uint32_t i = 0; v && i < v->n; i++) {
+                    const alias_key *k = &v->e[i].k;
+                    if (k->pool == pool || k->d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+                    if (v->e[i].lo >= phys_hi || v->e[i].end <= phys_lo) continue;
+                    uint64_t mlo = phys_lo > v->e[i].lo ? phys_lo : v->e[i].lo;
+                    if ((mlo >> ALIAS_CELL) != c) continue;
+                    g_alias_looks++;
+                    void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
+                    if (same_heap && same_heap_kept < 32 && [(__bridge id)val conformsToProtocol:@protocol(MTLTexture)] && ((__bridge id<MTLTexture>)val).heap == same_heap) {
+                        same_heap_kept++;
+                        continue;
+                    }
+                    if (alias_recent_locked(k, frame, sub) || serial_table_holds(val) || ghost_recent_locked(val, frame, sub)) continue;
+                    if (scratch_grace) {
+                        uintptr_t ok = (uintptr_t)val;
+                        if (nvn_hm_get(&g_alias_scratch, &ok) && (alias_recent_window_locked(k, frame, sub, sidle) || ghost_recent_for_locked(val, frame, sub, sidle))) continue;
+                    }
+                    if (n == cap) {
+                        uint32_t ncap = cap * 2;
+                        alias_key *nk = ks == stack_ks ? malloc(ncap * sizeof *nk) : realloc(ks, ncap * sizeof *nk);
+                        if (!nk) ODIE("the taken-over shared textures");
+                        if (ks == stack_ks) memcpy(nk, stack_ks, n * sizeof *nk);
+                        ks = nk; cap = ncap;
+                    }
+                    ks[n++] = *k;
+                    cross_n++;
+                }
+            }
+        }
+    }
     if (!n) return 0;
     uint32_t nsers = 0;
     if (g_ghost_names.n) {
@@ -511,17 +580,18 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
     if (dropped_held_buf) own_epoch();   // retired buffer-texture registrations live in g_alias without g_ghost entries
     else if (!nsers) own_note(0);
     g_alias_taken += n;
+    g_alias_cross_taken += cross_n;
     return n;
 }
-static uint32_t alias_take_over(const alias_key *nk, id<MTLHeap> same_heap, uint64_t frame, uint64_t sub) {
+static uint32_t alias_take_over(const alias_key *nk, uint64_t phys_lo, id<MTLHeap> same_heap, uint64_t frame, uint64_t sub) {
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return 0;
-    return alias_take_over_span(nk->pool, nk->off, nk->off + (int64_t)L.size, nk, nk->d.target == NVN_TEXTURE_TARGET_BUFFER, same_heap, frame, sub);
+    return alias_take_over_span(nk->pool, nk->off, nk->off + (int64_t)L.size, phys_lo, nk, nk->d.target == NVN_TEXTURE_TARGET_BUFFER, same_heap, frame, sub);
 }
 uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi) {
     if (!pool || hi <= lo || !atomic_load_explicit(&g_alias_n, memory_order_relaxed)) return 0;
     os_unfair_lock_lock(&g_smu);
-    uint32_t n = alias_take_over_span((uint64_t)(uintptr_t)pool, lo, hi, NULL, 1, nil, own_hook_frame(), own_hook_submission());
+    uint32_t n = alias_take_over_span((uint64_t)(uintptr_t)pool, lo, hi, 0, NULL, 1, nil, own_hook_frame(), own_hook_submission());
     os_unfair_lock_unlock(&g_smu);
     return n;
 }
@@ -619,7 +689,7 @@ uint32_t own_alias_trim_scratch(uint64_t target_bytes, uint64_t *bytes_freed) {
     os_unfair_lock_unlock(&g_smu);
     return n;
 }
-uint32_t own_alias_take_over_locked(const alias_key *k) { return alias_take_over(k, nil, own_hook_frame(), own_hook_submission()); }
+uint32_t own_alias_take_over_locked(const alias_key *k) { return alias_take_over(k, 0, nil, own_hook_frame(), own_hook_submission()); }
 void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_key *k, id o)) {
     uint64_t ck[2] = {(uint64_t)(uintptr_t)pool, (uint64_t)(off >> ALIAS_CELL)}; const alias_cell *cell = nvn_hm_get(&g_alias_cells, ck);   // every entry at this offset lies in its cell
     for (uint32_t i = 0; cell && i < cell->n; i++) {
@@ -630,7 +700,7 @@ void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_k
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o)) {
     for (uint32_t i = 0; i < g_alias.cap; i++) if (g_alias.vals[i]) fn((const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen), (__bridge id)g_alias.vals[i]);
 }
-own_alias_stats own_alias_stats_locked(void) { return (own_alias_stats){.n = g_alias.n, .cap = g_alias.cap, .cells = g_alias_cells.n, .evicted = g_alias_evicted, .taken = g_alias_taken, .pool_entries = g_alias_pool_entries, .looks = g_alias_looks}; }
+own_alias_stats own_alias_stats_locked(void) { return (own_alias_stats){.n = g_alias.n, .cap = g_alias.cap, .cells = g_alias_cells.n, .evicted = g_alias_evicted, .taken = g_alias_taken, .pool_entries = g_alias_pool_entries, .looks = g_alias_looks, .cross_taken = g_alias_cross_taken, .cross_dead = g_alias_cross_dead}; }
 
 static void prog_retired_clear_unpinned(uint64_t serial);
 const void *own_live_ref_locked(uint64_t k) { return nvn_hm_get(&g_by_serial, &k); }
@@ -796,14 +866,17 @@ id own_alias_take(uint64_t serial, const alias_key *k) {
 }
 // The takeover, the entry and the serial's publication in one hold. A texture another thread registered under the key since the caller's lookup missed is the one the storage's
 // serials share: the serial takes it, and the caller retires its own (replacing it instead, as the table did, left the first serial a texture no longer shared)
-id own_alias_publish_ex(uint64_t serial, const alias_key *k, id o, uint8_t scratch_rt, uint32_t approx_bytes) {
+id own_alias_publish_phys_ex(uint64_t serial, const alias_key *k, uint64_t phys_lo, id o, uint8_t scratch_rt, uint32_t approx_bytes) {
     id<MTLHeap> same_heap = [o conformsToProtocol:@protocol(MTLTexture)] ? ((id<MTLTexture>)o).heap : nil;
     os_unfair_lock_lock(&g_smu);
     uint64_t frame = own_hook_frame(), now = own_hook_submission(); id cur = hm_get_id(&g_alias, k);
     if (cur) { alias_seen(k, frame, now); o = cur; }
-    else { alias_take_over(k, same_heap, frame, now); alias_put_ex(k, o, frame, now, scratch_rt, approx_bytes); }
+    else { alias_take_over(k, phys_lo, same_heap, frame, now); alias_put_ex(k, phys_lo, o, frame, now, scratch_rt, approx_bytes); }
     tex_put_locked(serial, o);
     os_unfair_lock_unlock(&g_smu); return o;
+}
+id own_alias_publish_ex(uint64_t serial, const alias_key *k, id o, uint8_t scratch_rt, uint32_t approx_bytes) {
+    return own_alias_publish_phys_ex(serial, k, 0, o, scratch_rt, approx_bytes);
 }
 id own_alias_publish(uint64_t serial, const alias_key *k, id o) {
     return own_alias_publish_ex(serial, k, o, 0, 0);
@@ -818,7 +891,7 @@ id own_alias_publish_retired(const alias_key *k, id o) {
     os_unfair_lock_lock(&g_smu);
     uint64_t frame = own_hook_frame(), now = own_hook_submission(); id cur = hm_get_id(&g_alias, k);
     if (cur) { alias_seen(k, frame, now); o = cur; }
-    else { alias_take_over(k, same_heap, frame, now); alias_put(k, o, frame, now); }
+    else { alias_take_over(k, 0, same_heap, frame, now); alias_put(k, o, frame, now); }
     os_unfair_lock_unlock(&g_smu); return o;
 }
 
@@ -1067,7 +1140,7 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
     CFMutableSetRef pinned = CFSetCreateMutable(NULL, 0, NULL), dead = CFSetCreateMutable(NULL, 0, NULL);   // a pin holds a view's parents too (held_add)
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) { tex_pin *pin = g_tex_pins.vals[i]; if (!pin || !pin->object) continue;
         for (id o = (__bridge id)pin->object; o; o = view_parent(o)) CFSetAddValue(pinned, (__bridge const void *)o); }
-    alias_key *vk = NULL; uint32_t nv = 0, cap = 0;
+    alias_key *vk = NULL; uint32_t nv = 0, cap = 0, cross_n = 0;
     for (uint32_t i = 0; i < g_alias.cap; i++) {   // every non-buffer entry is asked (the replay layer keeps the stamps of those it is asked about)
         void *val = g_alias.vals[i]; if (!val) continue;
         const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
@@ -1078,7 +1151,24 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
         if (u.unheld_only && (serial_table_holds(val) || treg_table_holds(val))) continue;
         if (alias_recent_window_locked(k, frame, sub, alias_idle)) continue;
         nvn_texlayout L; nvn_tex_layout(&k->d, &L); if (!L.size) continue;
-        int64_t lo = k->off, hi = k->off + (int64_t)L.size; int over = 0;
+        int64_t lo = k->off, hi = k->off + (int64_t)L.size; int over = 0, cross_over = 0;
+        uint64_t phys_lo = g_alias_phys.n ? (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_phys, k) : 0;
+        if (phys_lo && phys_lo <= UINT64_MAX - L.size) {
+            uint64_t phys_hi = phys_lo + (uint64_t)L.size;
+            for (uint64_t c = phys_lo >> ALIAS_CELL; c <= (phys_hi - 1) >> ALIAS_CELL && !over; c++) {
+                const alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c);
+                for (uint32_t j = 0; v && j < v->n && !over; j++) {
+                    if (v->e[j].k.d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+                    if (v->e[j].lo >= phys_hi || v->e[j].end <= phys_lo) continue;
+                    uint64_t mlo = phys_lo > v->e[j].lo ? phys_lo : v->e[j].lo;
+                    if ((mlo >> ALIAS_CELL) != c) continue;
+                    void *x = nvn_hm_get(&g_alias, &v->e[j].k); own_use xu;
+                    over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use &&
+                           (!u.shared_storage || u.shared_storage != xu.shared_storage);
+                    if (over && v->e[j].k.pool != k->pool) cross_over = 1;
+                }
+            }
+        }
         for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
             uint64_t ck[2] = {k->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
             for (uint32_t j = 0; v && j < v->n && !over; j++) {
@@ -1096,6 +1186,7 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
         if (CFSetContainsValue(pinned, val)) { st.pinned++; continue; }
         if (nv == cap) { cap = cap ? cap * 2 : 64; alias_key *n = realloc(vk, cap * sizeof *vk); if (!n) ODIE("the released shared textures"); vk = n; }
         vk[nv++] = *k; CFSetAddValue(dead, val);
+        if (cross_over) cross_n++;
     }
     CFRelease(pinned);
     if (nv) {
@@ -1106,9 +1197,52 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
             alias_del(&vk[j]);
         }
         st.n = nv; st.serials = nk; *serials = ks; *nserials = nk;
+        g_alias_cross_dead += cross_n;
     }
     free(vk); CFRelease(dead);
     return st;
+}
+void own_alias_phys_diag_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint64_t *phys_entries, uint64_t *tu_total, uint64_t *tu_fresh_b, uint64_t *tu_same_stor_b, uint64_t *tu_no_writer_b, uint64_t *tu_over_b) {
+    uint64_t pe = 0, tt = 0, fb = 0, sb = 0, nwb = 0, ob = 0;
+    for (uint32_t i = 0; i < g_alias.cap; i++) {
+        void *val = g_alias.vals[i]; if (!val) continue;
+        const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
+        if (k->d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+        if (g_alias_phys.n && nvn_hm_get(&g_alias_phys, k)) pe++;
+        own_use u; if (!use_of || !use_of((__bridge id)val, &u)) continue;
+        tt++;
+        uint64_t sz = [(__bridge id)val respondsToSelector:@selector(allocatedSize)] ? ((__bridge id<MTLTexture>)val).allocatedSize : 0;
+        if (!u.use || now < u.use || now - u.use < idle) { fb += sz; continue; }
+        nvn_texlayout L; nvn_tex_layout(&k->d, &L); if (!L.size) continue;
+        int over = 0, same_stor = 0;
+        uint64_t phys_lo = g_alias_phys.n ? (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_phys, k) : 0;
+        if (phys_lo && phys_lo <= UINT64_MAX - L.size) {
+            uint64_t phys_hi = phys_lo + (uint64_t)L.size;
+            for (uint64_t c = phys_lo >> ALIAS_CELL; c <= (phys_hi - 1) >> ALIAS_CELL && !over; c++) {
+                const alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c);
+                for (uint32_t j = 0; v && j < v->n && !over; j++) {
+                    if (v->e[j].k.d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+                    if (v->e[j].lo >= phys_hi || v->e[j].end <= phys_lo) continue;
+                    uint64_t mlo = phys_lo > v->e[j].lo ? phys_lo : v->e[j].lo;
+                    if ((mlo >> ALIAS_CELL) != c) continue;
+                    void *x = nvn_hm_get(&g_alias, &v->e[j].k); own_use xu;
+                    if (x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use) {
+                        if (!u.shared_storage || u.shared_storage != xu.shared_storage) over = 1;
+                        else same_stor = 1;
+                    }
+                }
+            }
+        }
+        if (over) ob += sz;
+        else if (same_stor) sb += sz;
+        else nwb += sz;
+    }
+    if (phys_entries) *phys_entries = pe;
+    if (tu_total) *tu_total = tt;
+    if (tu_fresh_b) *tu_fresh_b = fb;
+    if (tu_same_stor_b) *tu_same_stor_b = sb;
+    if (tu_no_writer_b) *tu_no_writer_b = nwb;
+    if (tu_over_b) *tu_over_b = ob;
 }
 
 // Immutable host program descriptors: NVN reads an NVNprogram at BindProgram, so the game may finalize, reuse or unmap its guest storage before submitting the command buffer
@@ -1423,6 +1557,25 @@ int own_check_locked(char *why, size_t n) {
     uint64_t ents = 0;
     for (uint32_t i = 0; ok && i < g_alias_cells.cap; i++) if (g_alias_cells.vals[i]) ents += ((const alias_cell *)g_alias_cells.vals[i])->n;
     if (ok && ents != want_ents) { snprintf(why, n, "%llu index entries for the %llu cells the shared entries reach", (unsigned long long)ents, (unsigned long long)want_ents); ok = 0; }
+    uint64_t want_phys_ents = 0, phys_ents = 0;
+    for (uint32_t i = 0; ok && i < g_alias_phys.cap; i++) {
+        if (!g_alias_phys.vals[i]) continue;
+        const alias_key *k = (const alias_key *)(const void *)(g_alias_phys.keys + (size_t)i * g_alias_phys.klen);
+        if (!nvn_hm_get(&g_alias, k)) { snprintf(why, n, "physical alias entry (pool %#llx offset %#llx) has no sharing entry", (unsigned long long)k->pool, (unsigned long long)k->off); ok = 0; break; }
+        uint64_t phys_lo = (uint64_t)(uintptr_t)g_alias_phys.vals[i];
+        nvn_texlayout L; nvn_tex_layout(&k->d, &L);
+        if (phys_lo && L.size && phys_lo <= UINT64_MAX - L.size) {
+            uint64_t end = phys_lo + (uint64_t)L.size, c1 = (end - 1) >> ALIAS_CELL;
+            for (uint64_t c = phys_lo >> ALIAS_CELL; ok && c <= c1; c++) {
+                const alias_phys_cell *v = nvn_hm_get(&g_alias_phys_cells, &c); uint32_t j = 0;
+                if (v) for (; j < v->n; j++) if (!memcmp(&v->e[j].k, k, sizeof *k)) break;
+                if (!v || j == v->n) { snprintf(why, n, "physical alias entry (pool %#llx offset %#llx) missing from phys cell %llu", (unsigned long long)k->pool, (unsigned long long)k->off, (unsigned long long)c); ok = 0; }
+                want_phys_ents++;
+            }
+        }
+    }
+    for (uint32_t i = 0; ok && i < g_alias_phys_cells.cap; i++) if (g_alias_phys_cells.vals[i]) phys_ents += ((const alias_phys_cell *)g_alias_phys_cells.vals[i])->n;
+    if (ok && phys_ents != want_phys_ents) { snprintf(why, n, "%llu physical index entries for %llu physical cells", (unsigned long long)phys_ents, (unsigned long long)want_phys_ents); ok = 0; }
     uint64_t pool_ents = 0;
     for (uint32_t i = 0; ok && i < g_alias_pool.cap; i++) {
         const nvn_hmap *pm = g_alias_pool.vals[i]; if (!pm) continue;
