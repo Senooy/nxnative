@@ -364,9 +364,11 @@ static void nq_collect_rest_locked(nq_queue *q, uint64_t frame, uint64_t *rest, 
         int stop = 0;
         for (nq_node *rn = rj->first; rn && *nrest < cap; rn = rn->next) {
             if (rn->kind == NQ_COMMANDS) rest[(*nrest)++] = (uintptr_t)rn->bytes;
-            else if (rn->kind != NQ_FENCE) { stop = 1; break; }
+            // A fence can release a reader on another queue before the next
+            // command list. Neither graph nor legacy lookahead may cross it.
+            else { stop = 1; break; }
         }
-        if (stop || rj->open) break;
+        if (stop || rj->open || (rj->receipt && rj->receipt->fenced)) break;
     }
 }
 static void *nq_worker(void *unused) {
