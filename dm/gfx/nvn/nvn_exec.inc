@@ -28,6 +28,41 @@ static inline int queue_op_is_comp_only(uint32_t op, const void *a) {
         default: return 0;
     }
 }
+// A secondary queue initially owns only compute and shared bindings. A
+// straight-line compute or upload list has no render pass to plan. Keep the
+// graphics owner's state warm and let normal replay handle its barriers.
+// Calls and jumps take the full path, including graphics restoration.
+static int queue_list_compute_only(const uint8_t *p) {
+    while (p) {
+        op_hdr h;
+        memcpy(&h, p, sizeof h);
+        if (h.op == OP_END) return 1;
+        if (h.size < sizeof h || h.op == OP_JUMP || h.op == OP_CALL
+            || !queue_op_is_comp_only(h.op, p + 8)) return 0;
+        p += h.size;
+    }
+    return 0;
+}
+// Consume a run of bindings inside a planned multi-draw pass. All
+// draw_binding_op setters preserve the pending unbind, lazy clears and
+// deferred draw copies. They use the normal state_op setters, including
+// their dirty generations. Calls, jumps, redirects, copies, hoist ranges
+// and actual draws always go back through the full replay loop.
+static inline const uint8_t *srg_replay_bindings(const uint8_t *p) {
+    if (g_srg_cur_pass_node < 0 || !g_srg.valid || g_rph_in || g_rph_skip_n || g_rph_active_end
+        || g_rph_stop || g_b2b_n || g_b2b_notes_pend || (g_active_queue && g_gfx_owner != g_active_queue)) return p;
+    const nvn_rg_node_t *nd = &g_srg.nodes[g_srg_cur_pass_node];
+    if (nd->draw_count < 2) return p;
+    while (p && p != nd->end_op) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (!draw_binding_op(h.op) || h.size < sizeof h || (g_mrun.n && !geo_mesh_keeps(h.op))) break;
+        g_exec_cur = p;
+        if (h.op == OP_DEPTH_BOUNDS) g_dbnd_ops++;
+        if (!state_op(h.op, p + 8)) break;
+        p += h.size;
+    }
+    return p;
+}
 void mtl_exec(const uint8_t *p) {
     g_in_exec++;
     g_tess_nrun = 0;
@@ -35,9 +70,20 @@ void mtl_exec(const uint8_t *p) {
     if (__builtin_expect(g_in_exec == 1 && !g_rph_in && !g_rph_active_end && !g_rph_skip_n, 1)) {
         // Activation initially swaps only compute fields. The graph reads
         // graphics bindings and attachments before the first replayed op.
-        if (g_active_queue && g_gfx_owner != g_active_queue && !g_classic && srg_on())
-            queue_take_gfx_slow();
-        srg_ingest_submission(p);
+        if (g_active_queue && g_gfx_owner != g_active_queue && !g_classic && srg_on()) {
+            uint64_t started = commit_now();
+            if (queue_list_compute_only(p)) {
+                srg_reset_sub();
+                g_srg_alias_dirty = 1;
+                g_srg_stats.compute_only++;
+                g_srg_stats.submissions++;
+                g_srg_stats.build_ns += commit_now() - started;
+            } else {
+                g_srg_stats.build_ns += commit_now() - started;
+                queue_take_gfx_slow();
+                srg_ingest_submission(p);
+            }
+        } else srg_ingest_submission(p);
     }
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
     int trace = dump_all && passdump();   // Normal mode does not check the frame range per operation; the full command position is only used for the designated diagnostic frames
@@ -346,6 +392,9 @@ void mtl_exec(const uint8_t *p) {
         }
         p += h.size;
         if (g_rg_redirect) { p = g_rg_redirect; g_rg_redirect = NULL; }   // a level-grouped run (rg_plan) replays from its copy
+        else if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW)
+                 && g_srg_cur_pass_node >= 0 && !ap && !trace && !passdump())
+            p = srg_replay_bindings(p);
     }
 }
 

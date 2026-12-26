@@ -37,7 +37,21 @@ static NvShader *shader_get(NSString *key, int stage) {
     CHECK([key isEqual:@"rt_library_b"]);
     return test_shader;
 }
+// The fixture has no shader LRU. Model its pin by holding the function
+// strongly and check the lifetime around every real pipeline creation.
+typedef struct { id<MTLFunction> function; } nvn_shader_pin_t;
+static __weak id<MTLFunction> pinned_function;
+static void sh_pin_1(nvn_shader_pin_t *pin, NvShader *sh) {
+    CHECK(!pinned_function);
+    pinned_function = pin->function = sh->fn;
+}
+static void sh_pin_end(nvn_shader_pin_t *pin) {
+    CHECK(pin->function && pinned_function == pin->function);
+    pinned_function = nil;
+    pin->function = nil;
+}
 static id<MTLComputePipelineState> cps_new(id<MTLFunction> fn, NSError **error) {
+    CHECK(fn && fn == pinned_function);
     pipeline_calls++; if (pipeline_failure) return nil;
     return [g_dev newComputePipelineStateWithFunction:fn error:error];
 }

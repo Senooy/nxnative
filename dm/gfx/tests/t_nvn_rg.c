@@ -11,6 +11,7 @@
 //   9. Exact MTL4VisibilityOptionResourceAlias dataflow narrowing & cross-submission dirty propagation
 //  10. Zero-malloc steady-state reset / epoch wraparound / op-pointer lookup integrity
 #include "../nvn/nvn_rg.h"
+#include "../nvn/include/nvn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,6 +148,14 @@ static void test_tbdr_hazards_and_combined_ds(void) {
     CHECK((rg.nodes[p0].dead_store_mask & (1u << 8)) != 0, "Depth plane cleared without read -> dead store");
     CHECK((rg.nodes[p0].dead_store_mask & (1u << 9)) == 0, "Stencil plane loaded -> NOT dead store");
     CHECK((rg.nodes[p0].memoryless_mask & (3u << 8)) == 0, "Combined D/S with stencil live -> neither plane promoted to memoryless");
+
+    rg.nodes[p1].att[9].load_kind = NVN_RG_LOAD_CLEAR;
+    nvn_rg_solve_tbdr(&rg);
+    CHECK((rg.nodes[p0].memoryless_mask & (3u << 8)) == (3u << 8),
+          "An opening clear of both planes kills both before the first depth/stencil read");
+    rg.nodes[p1].flags |= NVN_RG_NF_COND_UNKNOWN;
+    nvn_rg_solve_tbdr(&rg);
+    CHECK(!rg.nodes[p0].memoryless_mask, "Conditional clears leave both planes live");
 
     // Now test opaque read barrier: kills nothing past opaque read.
     nvn_rg_reset(&rg, 0, 0);
@@ -467,6 +476,36 @@ static void test_physical_pass_lifetime(void) {
     nvn_rg_analyze(&rg);
     CHECK(!rg.nodes[p].dead_store_mask && !rg.nodes[p].memoryless_mask, "Command boundary preserves continuation output");
 
+    // Ordering fragments need not close the encoder. A clear in the next
+    // list can be a triangle whose result is read after the shared pass.
+    nvn_rg_reset(&rg, 0, 0);
+    ra = nvn_rg_intern_res(&rg, &a);
+    p = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, ops, 0);
+    rg.nodes[p].draw_count = 1;
+    rg.nodes[p].att[0] = (nvn_rg_att_t){.res_id=ra, .load_kind=NVN_RG_LOAD_CLEAR, .written=1, .ov_ok=1};
+    int barrier = nvn_rg_add_node(&rg, NVN_RG_NODE_SYNC, ops + 8, 0);
+    rg.nodes[barrier].cmd_idx = 1;
+    rg.nodes[barrier].flags = NVN_RG_NF_SYNC_BARRIER;
+    rg.nodes[barrier].barrier_bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT;
+    q = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, ops + 16, 0);
+    rg.nodes[q].cmd_idx = 1;
+    rg.nodes[q].att[0] = rg.nodes[p].att[0];
+    int read = nvn_rg_add_node(&rg, NVN_RG_NODE_COPY, ops + 24, 0);
+    nvn_rg_add_edge(&rg, read, ra, NVN_RG_ACC_READ);
+    nvn_rg_analyze(&rg);
+    CHECK(!rg.nodes[p].dead_store_mask && !rg.nodes[p].memoryless_mask,
+          "ORDER_FRAGMENTS preserves the in-encoder clear for the reader");
+
+    // The clear-only node lists A alone even when the encoder also has D.
+    nvn_rg_res_t d = make_tex_res(703, 10, 131072, 0x120000, 65536, NVN_FORMAT_DEPTH32F, 1, 1, 0);
+    rg.nodes[p].att[8] = (nvn_rg_att_t){.res_id=nvn_rg_intern_res(&rg, &d), .load_kind=NVN_RG_LOAD_CLEAR, .written=1, .ov_ok=1};
+    rg.nodes[p].flags |= NVN_RG_NF_HAS_DEPTH_ATT;
+    rg.nodes[p].rt_hash = 0xAD;
+    nvn_rg_analyze(&rg);
+    CHECK(!nvn_rg_pass_rt_same(&rg, &rg.nodes[p], &rg.nodes[q])
+          && !(rg.nodes[p].dead_store_mask & 1u) && !(rg.nodes[p].memoryless_mask & 1u),
+          "ORDER_FRAGMENTS preserves a clear of A in the A+D encoder");
+
     nvn_rg_reset(&rg, 0, 0);
     ra = nvn_rg_intern_res(&rg, &a);
     p = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, ops, 0);
@@ -483,6 +522,8 @@ static void test_physical_pass_lifetime(void) {
     a.is_aliased = 1;
     b.is_aliased = 1;
     a.alias_group = b.alias_group = 42;
+    a.metal_root = 17;
+    b.metal_root = 18;
     ra = nvn_rg_intern_res(&rg, &a);
     int rb = nvn_rg_intern_res(&rg, &b);
     p = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, ops, 0);
@@ -492,7 +533,7 @@ static void test_physical_pass_lifetime(void) {
     int alias = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, ops + 16, 0);
     nvn_rg_add_edge(&rg, alias, rb, NVN_RG_ACC_READ);
     nvn_rg_analyze(&rg);
-    CHECK(!(rg.nodes[q].flags & NVN_RG_NF_ALIAS_BARRIER) && rg.nodes[alias].need_alias_vis,
+    CHECK(!rg.nodes[q].need_alias_vis && !(rg.nodes[q].flags & NVN_RG_NF_ALIAS_BARRIER) && rg.nodes[alias].need_alias_vis,
           "Relaxed read of the writer cannot clear the hazard for another heap view");
     rg.epoch = UINT32_MAX;
     nvn_rg_reset(&rg, 0, 0);
@@ -500,7 +541,82 @@ static void test_physical_pass_lifetime(void) {
     nvn_rg_destroy(&rg);
 }
 
+static void test_indexed_edges_and_liveness(void) {
+    nvn_rg_t rg;
+    nvn_rg_init(&rg);
+    // Exercise both allocation boundaries, including a resource ID reused
+    // at exactly the same edge index after a reset.
+    for (unsigned round = 0; round < 2; ++round) {
+        nvn_rg_reset(&rg, 1, 0);
+        int p = nvn_rg_add_node(&rg, NVN_RG_NODE_COMPUTE, NULL, 0);
+        for (unsigned i = 0; i < 600; ++i) {
+            nvn_rg_res_t t = make_buf_res(0x100000 + (599-i) * 4096, 4096, 1, 0);
+            int id = nvn_rg_intern_res(&rg, &t);
+            nvn_rg_add_edge(&rg, p, id, NVN_RG_ACC_READ);
+        }
+        for (int i = 599; i >= 0; --i) nvn_rg_add_edge(&rg, p, i, NVN_RG_ACC_WRITE);
+        int q = nvn_rg_add_node(&rg, NVN_RG_NODE_COMPUTE, NULL, 0);
+        nvn_rg_add_edge(&rg, q, 0, NVN_RG_ACC_READ);
+        CHECK(rg.n_edges == 601 && rg.nodes[p].edge_hi == rg.nodes[q].edge_lo
+              && rg.edges[0].access == (NVN_RG_ACC_READ | NVN_RG_ACC_WRITE)
+              && rg.edges[600].access == NVN_RG_ACC_READ, "Access bits merge only within the node and epoch");
+        nvn_rg_solve_tbdr(&rg);
+        CHECK(!nvn_rg_add_edge(&rg, p, 0, NVN_RG_ACC_WRITE) && rg.overflowed, "Non-tail insert fails closed");
+    }
+
+    nvn_rg_reset(&rg, 0, 0);
+    int older = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, NULL, 0);
+    nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, NULL, 0);
+    nvn_rg_res_t root = make_tex_res(77, 3, 0, 0x300000, 65536, 1, 0, 1, 1);
+    int r = nvn_rg_intern_res(&rg, &root);
+    CHECK(!nvn_rg_add_edge(&rg, older, r, NVN_RG_ACC_READ) && rg.overflowed,
+          "An empty tail cannot share its first edge with the preceding node");
+    nvn_rg_res_t moved = root;
+    moved.mem_lo += 65536;
+    moved.mem_hi += 65536;
+    CHECK(!nvn_rg_res_sub_covers(&root, &moved), "A remapped pool offset is not a full overwrite");
+    // Each row occupies one 64-byte GOB column, but R8 writes only 16 of those bytes.
+    nvn_rg_res_t rgba = make_tex_res(80, 3, 0, 0x300000, 64 * 256, NVN_FORMAT_RGBA8, 0, 1, 1);
+    rgba.width = 16;
+    rgba.height = 256;
+    nvn_rg_res_t r8 = rgba;
+    r8.serial++;
+    CHECK(nvn_rg_res_sub_covers(&rgba, &r8), "A matching layout at the same address covers the target");
+    r8.format = NVN_FORMAT_R8;
+    CHECK(!nvn_rg_res_sub_covers(&rgba, &r8), "Equal GOB allocation sizes cannot prove an R8 clear covers RGBA8");
+
+    for (int mode = 0; mode < 7; ++mode) {
+        nvn_rg_reset(&rg, 1, 0);
+        nvn_rg_res_t color = make_tex_res(7777, 1, 0, 0x2100000, 65536, 1, 0, 1, 1);
+        color.alias_group = 42;
+        int a = nvn_rg_intern_res(&rg, &color);
+        int p = nvn_rg_add_node(&rg, NVN_RG_NODE_PASS, NULL, 0);
+        rg.nodes[p].att[0] = (nvn_rg_att_t){.res_id=a, .ov_ok=1, .load_kind=NVN_RG_LOAD_CLEAR, .written=1};
+        int q = nvn_rg_add_node(&rg, NVN_RG_NODE_COMPUTE, NULL, 0);
+        for (int i = 129; i >= 0; --i) {
+            nvn_rg_res_t buf = make_buf_res(0x4000000 + i * 8192, 4096, 1, 0);
+            nvn_rg_add_edge(&rg, q, nvn_rg_intern_res(&rg, &buf), NVN_RG_ACC_READ);
+        }
+        nvn_rg_res_t read = make_tex_res(4044, 2, 0, 0x2110000, 1024, 1, 0, 1, 1);
+        if (mode == 1) --read.mem_lo;                // last byte of the target
+        if (mode == 2) read.serial = color.serial;  // alternate descriptor for the same object
+        if (mode == 3) read.alias_group = 42;       // distinct placement on the same heap
+        if (mode == 4) read.is_sparse = 1;
+        if (mode == 5) read.mem_lo = read.mem_hi = 0;
+        nvn_rg_add_edge(&rg, q, nvn_rg_intern_res(&rg, &read), NVN_RG_ACC_READ);
+        int k = nvn_rg_add_node(&rg, NVN_RG_NODE_CLEAR_TEX, NULL, 0);
+        nvn_rg_add_edge(&rg, k, a, NVN_RG_ACC_WRITE | NVN_RG_ACC_FULL_KILL);
+        if (mode == 6) rg.nodes[k].flags = NVN_RG_NF_COND_UNKNOWN;
+        nvn_rg_solve_tbdr(&rg);
+        CHECK(rg.nodes[p].dead_store_mask == (unsigned)(mode == 0)
+              && rg.nodes[p].memoryless_mask == (unsigned)(mode == 0),
+              "Only a disjoint read followed by an unconditional full clear kills the store");
+    }
+    nvn_rg_destroy(&rg);
+}
+
 int main(void) {
+    test_indexed_edges_and_liveness();
     test_physical_pass_lifetime();
     test_unbounded_tbdr_and_fs_overwrite();
     test_tbdr_hazards_and_combined_ds();

@@ -70,6 +70,8 @@ enum {
     NVN_RG_NF_ALIAS_BARRIER   = 1u << 15, // known unconditional ResourceAlias flush at entry
     NVN_RG_NF_MAY_SPLIT       = 1u << 16, // deferred update/copy can force a store and reopen during replay
     NVN_RG_NF_LAZY_TEX        = 1u << 17, // a Metal backing was unavailable during the liveness proof
+    NVN_RG_NF_WIDE_READ       = 1u << 18, // tail conservatively reads and writes arbitrary storage
+    NVN_RG_NF_LATE_POOL       = 1u << 19, // a later draw can observe all pre-barrier texture clears
 };
 
 typedef struct nvn_rg_res {
@@ -94,6 +96,7 @@ typedef struct nvn_rg_res {
     uint64_t serial;                 // NVN texture serial (0 for buffers)
     uint64_t mem_lo;                 // guest VA inclusive start (0 if unknown)
     uint64_t mem_hi;                 // guest VA exclusive end
+    uint64_t metal_root;             // root texture GPU resource ID for placed views, zero if unknown
     uint64_t alias_group;            // opaque Metal placement-heap / alias-domain ID (0 if unaliased)
 } nvn_rg_res_t;
 
@@ -162,6 +165,11 @@ typedef struct nvn_rg {
 
     nvn_rg_edge_t    *edges;
     uint32_t          n_edges, cap_edges;
+    // The tail node's contiguous edge range is its stamp. Reset each slot
+    // once, when its resource ID is issued for the current graph epoch.
+    uint32_t         *last_edge;
+    struct rg_live   *live;           // reusable reverse liveness scratch
+    uint32_t         *order, *tmp;
 
     // Open-addressed O(1) map from command pointer -> node_idx (lazily reset via epoch).
     nvn_rg_op_slot_t *op_map;

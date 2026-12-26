@@ -30,6 +30,10 @@ typedef struct nvn_rg_stats {
     uint64_t nodes_built;            // total graph nodes built
     uint64_t passes_built;           // render-pass nodes built
     uint64_t build_ns;               // cumulative CPU time spent in single-pass ingest + solve (ns)
+    uint64_t solve_ns;               // time in the four solvers, included in build_ns
+    uint64_t compute_only;           // secondary lists handled by the opcode preflight alone
+    uint64_t queued, reused;         // command lists looked ahead and subsequently reused
+    uint64_t edges_built, resources_built, ops_walked;
     uint64_t rg_hits;                // O(1) graph query hits replacing legacy op_cursor scans
     uint64_t rg_misses;              // fallback to legacy scanner (e.g. recursive/hoisted/incomplete)
     uint64_t dead_store_hits;        // dead stores proved by the Render Graph

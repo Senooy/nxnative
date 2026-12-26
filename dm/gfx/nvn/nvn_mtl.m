@@ -551,6 +551,9 @@ enum { BUFTEX_MAX = 512 };
 typedef struct { const void *tex, *buf; uint64_t lo, hi; } buftex_ent;
 static os_unfair_lock g_buftex_lk = OS_UNFAIR_LOCK_INIT;
 static buftex_ent g_buftex[BUFTEX_MAX]; static int g_nbuftex, g_buftex_over;
+// A removal and insertion can leave g_buftex_n unchanged while moving a
+// buffer-backed texture to a previously clean page of the very same pool.
+static _Atomic uint64_t g_buftex_gen;
 static inline void buftex_note_add(id<MTLAllocation> r) {
     if (![(id)r conformsToProtocol:@protocol(MTLTexture)]) return;
     id<MTLTexture> t = (id<MTLTexture>)r; id<MTLBuffer> b = t.buffer;
@@ -561,6 +564,7 @@ static inline void buftex_note_add(id<MTLAllocation> r) {
     if (g_nbuftex < BUFTEX_MAX) g_buftex[g_nbuftex++] = (buftex_ent){(__bridge const void *)t, (__bridge const void *)b, lo, lo + span};
     else g_buftex_over = 1;
     atomic_store_explicit(&g_buftex_n, (unsigned)(g_nbuftex + g_buftex_over), memory_order_release);
+    atomic_fetch_add_explicit(&g_buftex_gen, 1, memory_order_release);
     os_unfair_lock_unlock(&g_buftex_lk);
 }
 static inline void buftex_note_rm(id<MTLAllocation> r) {
@@ -569,7 +573,11 @@ static inline void buftex_note_rm(id<MTLAllocation> r) {
     const void *tp = (__bridge const void *)r;
     os_unfair_lock_lock(&g_buftex_lk);
     for (int i = 0; i < g_nbuftex; i++) {
-        if (g_buftex[i].tex == tp) { g_buftex[i] = g_buftex[--g_nbuftex]; break; }
+        if (g_buftex[i].tex == tp) {
+            g_buftex[i] = g_buftex[--g_nbuftex];
+            atomic_fetch_add_explicit(&g_buftex_gen, 1, memory_order_release);
+            break;
+        }
     }
     atomic_store_explicit(&g_buftex_n, (unsigned)(g_nbuftex + g_buftex_over), memory_order_release);
     os_unfair_lock_unlock(&g_buftex_lk);
@@ -4325,6 +4333,7 @@ static void srg_note_alias_cleared(void);
 static void srg_log_stat(void);
 static void srg_ingest_submission(const uint8_t *entry);
 static void srg_enter_pass(const uint8_t *op_ptr, int clear_only, int pre_depth);
+static int  srg_late_pool(const uint8_t *op_ptr);
 static void srg_leave_pass(void);
 static void srg_note_draw_issued(void);
 static int  srg_can_preattach_depth(const uint8_t *op_ptr);
@@ -4333,6 +4342,7 @@ static int  srg_apply_dead_store(void);
 static void srg_hoist_hints(const uint8_t *op_ptr, int *cs_hint, int *rp_hint);
 static MTL4VisibilityOptions srg_pass_vis(MTL4RenderPassDescriptor *d, uint32_t att_mask, int *narrowed);
 static int  srg_pass_alias_clean(void);
+static int  srg_defer_attachment_notes(void);
 static int  srg_alias_on(void);
 static MTL4VisibilityOptions srg_comp_vis(int *narrowed);
 static void srg_enter_dispatch(const uint8_t *op_ptr);
@@ -4567,7 +4577,19 @@ static int ad_pass(MTL4RenderPassDescriptor *d, uint32_t mask) {   // 1: this pa
         for (int i = 0; i < g_ad_n; i++) if (g_ad[i].owner == o && g_ad[i].tex != base) need = 1; }
     return need;
 }
-static void ad_note(MTL4RenderPassDescriptor *d, uint32_t mask) {
+// A heap attachment with an unknown store action writes its backing only
+// at the end of the encoder. Keep these notes out of the incoming writer
+// set until sd_finish has resolved the store, including paired D/S rules.
+static uint32_t g_ad_pending;
+static typeof(g_ad[0]) g_ad_pending_heap[18];
+static int g_ad_noted;
+static inline void ad_add_heap(void *o, void *base) {
+    int i = 0; for (; i < g_ad_n; i++) if (g_ad[i].owner == o) break;
+    if (i < g_ad_n) { if (g_ad[i].tex != base) g_ad[i].tex = NULL; }
+    else if (g_ad_n < 32) { g_ad[g_ad_n].owner = o; g_ad[g_ad_n].tex = base; g_ad_n++; }
+    else { g_ad_all = 1; g_ad_alias_all = 1; g_ad_over++; }
+}
+static int ad_note_start(MTL4RenderPassDescriptor *d, uint32_t mask, int defer) {
     int wrote = 0;
     for (uint32_t m = mask & AD_MASK_ALL; m; m &= m - 1) { int k = __builtin_ctz(m); id<MTLTexture> t; MTLStoreAction sa;
         if (k < 8) { MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[k]; t = a.texture; sa = a.storeAction; }
@@ -4578,12 +4600,29 @@ static void ad_note(MTL4RenderPassDescriptor *d, uint32_t mask) {
         { int bb = t.isSparse; id<MTLTexture> u = t; while (u && !bb) { bb = u.buffer != nil || u.isSparse; u = u.parentTexture; }
           if (bb) { g_ad_all = 1; g_ad_alias_all = 1; g_rp_wrote_buf = 1; g_ad_bufatt++; wrote = 1; continue; } }
         void *base = NULL, *o = ad_owner(t, &base); if (!o) continue;
-        int i = 0; for (; i < g_ad_n; i++) if (g_ad[i].owner == o) break;
-        if (i < g_ad_n) { if (g_ad[i].tex != base) g_ad[i].tex = NULL; }   // two textures of one heap written since the last flush: any access to it needs the flush
-        else if (g_ad_n < 32) { g_ad[g_ad_n].owner = o; g_ad[g_ad_n].tex = base; g_ad_n++; }
-        else { g_ad_all = 1; g_ad_alias_all = 1; g_ad_over++; }
+        if (defer && sa == MTLStoreActionUnknown) {
+            g_ad_pending |= 1u << k;
+            g_ad_pending_heap[k] = (typeof(g_ad[0])){o, base};
+            continue;
+        }
+        ad_add_heap(o, base);
         wrote = 1; }
     g_ad_wr += wrote;
+    return wrote;
+}
+static void ad_note(MTL4RenderPassDescriptor *d, uint32_t mask) {
+    ad_note_start(d, mask, 0);
+}
+static void ad_finish_notes(uint32_t dead) {
+    if (!g_ad_pending) return;
+    g_ad_mask &= ~(dead & g_ad_pending);
+    uint32_t stores = g_ad_pending & ~dead;
+    for (uint32_t m = stores; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        ad_add_heap(g_ad_pending_heap[k].owner, g_ad_pending_heap[k].tex);
+    }
+    if (stores && !g_ad_noted) g_ad_wr++;
+    g_ad_pending = 0;
 }
 static void rpw_note(MTL4RenderPassDescriptor *d, uint32_t mask) {
     if (!d || g_rpw_all) return;
@@ -4787,7 +4826,11 @@ static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass_ex(MTL4RenderPassDes
         g_ad_flushed = 1; g_ad_entry_dirty = 0;
         g_ad_relaxed = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear();
     }
-    if (bg) { ad_note(d, att_mask); g_ad_pd = d; g_ad_mask = att_mask; } else { g_ad_pd = nil; g_ad_mask = 0; }
+    g_ad_pending = 0;
+    if (bg) {
+        g_ad_noted = ad_note_start(d, att_mask, alias_post_note_on() && srg_defer_attachment_notes());
+        g_ad_pd = d; g_ad_mask = att_mask;
+    } else { g_ad_pd = nil; g_ad_mask = 0; }
     if (!clear_only) g_game_barrier = 0;
     [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e;
 }
@@ -15357,7 +15400,10 @@ static void *rp_begin_ex_(int clear_only) {
     uint8_t mless_c = 0, mless_d = 0, mless_s = 0;
     g_enc_unwritten_c = 0;
     g_enc_unused_d = 0;
-    if (mless_on() && !g_classic && !clear_only && !bare && ov_pass_ok && !g_rp_aw && !g_ks_pass_natt && !g_fb_tiled_bar && g_in_exec && (uint64_t)pw * ph >= 4096u) {
+    // After lc_take_rt, a later draw can still read a waiting clear and
+    // end this encoder in lc_resolve_prog. Its prefix must be reloadable
+    // even if the whole pass ends in a discard or a full overwrite.
+    if (!g_nlc && mless_on() && !g_classic && !clear_only && !bare && ov_pass_ok && !g_rp_aw && !g_ks_pass_natt && !g_fb_tiled_bar && g_in_exec && (uint64_t)pw * ph >= 4096u) {
         sd_att mcand[10] = {0};
         uint32_t cmask = 0;
         for (int i = 0; i < nc; i++) {
@@ -15851,12 +15897,15 @@ static size_t g_shmap_tbl_cap, g_shmap_tbl_n;
 static char *g_shmap_arena;
 static size_t g_shmap_arena_len, g_shmap_arena_cap;
 
+// The stage name in the shader map has both byte and NSString consumers.
+// Its spelling is independent of the geometry helper buffer binding kind.
+#define SHMAP_GEOMETRY_STAGE "geometry"
 static NSString *shmap_stage_str(uint8_t id) {
     switch (id) {
         case 1: return @"vertex";
         case 2: return @"pixel";
         case 3: return @"compute";
-        case 4: return @"geometry";
+        case 4: return @SHMAP_GEOMETRY_STAGE;
         case 5: return @"tess_control";
         case 6: return @"tess_evaluation";
         case 7: return @"task";
@@ -15868,7 +15917,7 @@ static uint8_t shmap_stage_id_bytes(const char *s, size_t n) {
     if (n == 6 && !memcmp(s, "vertex", 6)) return 1;
     if (n == 5 && !memcmp(s, "pixel", 5)) return 2;
     if (n == 7 && !memcmp(s, "compute", 7)) return 3;
-    if (n == 8 && !memcmp(s, "geometry", 8)) return 4;
+    if (n == sizeof(SHMAP_GEOMETRY_STAGE) - 1 && !memcmp(s, SHMAP_GEOMETRY_STAGE, n)) return 4;
     if (n == 12 && !memcmp(s, "tess_control", 12)) return 5;
     if (n == 15 && !memcmp(s, "tess_evaluation", 15)) return 6;
     if (n == 4 && !memcmp(s, "task", 4)) return 7;
@@ -16347,6 +16396,8 @@ typedef struct {
     uint32_t *cb_ext;                // 16 entries when cb_extent.tsv bounds uniform slots (NULL otherwise)
     uint8_t *lists_buf, *buf_idx, *tex_idx, *dsr_idx;   // compact per-shader buffer/texture/dsr binding index lists (sh_lists_make)
     uint8_t dsr_n, dsr_ubo_bad, fb_texu_ok; uint16_t dsr_ubo_mask, fb_texu_mask;
+    uint16_t rg_ssbo_mask;  // read-only SBUFP slots eligible for direct shadow-state access
+    uint8_t rg_complex_buf; // writes or indirect buffers require reflection
     uint32_t rg_tex_mask;   // bits 0..30: direct and array C2 slots; bit 31: high slots, IMG*, TEXU/TBUFU/TEXA
     uint64_t dsr_c_pass, dsr_c_rtver, dsr_c_rg, dsr_c_sg, dsr_c_pg, dsr_c_pgen, dsr_c_rcg, dsr_c_ubdv, dsr_c_agen, dsr_c_ugen; int dsr_c_flags, dsr_c_tb, dsr_c_np, dsr_c_nu;
     uint64_t ubdt_agen, ubdt_fgen;
@@ -17642,7 +17693,7 @@ static NSString *shader_stage(NSString *key) {
 }
 static int stage_of(NSString *stage) {
     if ([stage isEqualToString:@"vertex"]) return 0; if ([stage isEqualToString:@"pixel"]) return 1; if ([stage isEqualToString:@"compute"]) return 5;
-    if ([stage isEqualToString:@"hull"]) return 3; if ([stage isEqualToString:@"domain"]) return 4; if ([stage isEqualToString:@"geometry"]) return 2;
+    if ([stage isEqualToString:@"hull"]) return 3; if ([stage isEqualToString:@"domain"]) return 4; if ([stage isEqualToString:@SHMAP_GEOMETRY_STAGE]) return 2;
     if ([stage isEqualToString:@"task"]) return 3; if ([stage isEqualToString:@"mesh"]) return 4;   // NVN2: in the tessellation stages' places (hle_nvn.c st_host)
     if ([stage isEqualToString:@"raytracing"]) return NVN_RT_RESOURCE_STAGE;
     return -1;
@@ -20948,12 +20999,19 @@ static inline int gfx_stage_bits(int stages) { return (stages & 0x1f) | (stages 
 // the vertex slot, every draw had no vertex shader (pso_get_), and the screen stayed black. Fragment, geometry and tessellation still unbind when absent (Xenoblade Chronicles 2
 // binds vertex-only programs with 0x1f after VS+FS; Mario Kart World and Ocarina of Time bind depth-only task/mesh programs with 0xff / 0xc3), NVN2 mesh programs still replace
 // the vertex slot, and NULL, compute-only and partially unmapped programs stay as before.
-static const prog_t *bind_stages(const prog_t *p, int stages) {
+static inline unsigned effective_gfx_stages(const prog_t *p, int stages) {
     if (p && (stages & 1)) {
         uint8_t m = prog_stage_mask(p);
         if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) stages &= ~1;
     }
-    for (int st = 0; st < 5; st++) if (stages >> st & 1) S.bst[st] = p;
+    return gfx_stage_bits(stages);
+}
+static inline void bst_apply_bind(const prog_t *bst[5], const p_bind_program *bp) {
+    unsigned mask = effective_gfx_stages(bp->prog, bp->stages);
+    for (int st = 0; st < 5; st++) if (mask >> st & 1) bst[st] = bp->prog;
+}
+static const prog_t *bind_stages(const prog_t *p, int stages) {
+    bst_apply_bind(S.bst, &(p_bind_program){p, stages});
     const prog_t *v = S.bst[0] ? S.bst[0] : S.bst[4];   // a mesh program has no vertex stage
     if (!v) return NULL;
     int same = 1; for (int st = 1; st < 5; st++) if (S.bst[st] && S.bst[st] != v) same = 0;
@@ -21089,7 +21147,10 @@ static void rt_preserve_bound(void) {
 static void queue_program_preserve(void) {
     queue_state *q=g_active_queue; if(!q) return;
     int owns_gfx = g_gfx_owner == q;
-    const prog_t *bound[7]={owns_gfx?S.bst[0]:NULL,owns_gfx?S.bst[1]:NULL,owns_gfx?S.bst[2]:NULL,owns_gfx?S.bst[3]:NULL,owns_gfx?S.bst[4]:NULL,S.cprog,S.rprog};
+    // A compute submission can repack this queue's program slots while
+    // another queue owns S.bst. Remap the saved stages in that case.
+    const prog_t **bst = owns_gfx ? S.bst : q->s.bst;
+    const prog_t *bound[7]={bst[0],bst[1],bst[2],bst[3],bst[4],S.cprog,S.rprog};
     int changed=0;
     for(int i=0;i<7;i++) if(bound[i] && ((uintptr_t)bound[i]<(uintptr_t)q->programs || (uintptr_t)bound[i]>=(uintptr_t)(q->programs+7))) changed=1;
     if(!changed) return;
@@ -21103,10 +21164,8 @@ static void queue_program_preserve(void) {
     for(int i=0;i<7;i++) if(q->programs[i].serial) mtl_prog_unpin(&q->programs[i]);
     memset(q->programs,0,sizeof q->programs);
     for(int i=0;i<count;i++) q->programs[i]=next[i];
-    if(owns_gfx) {
-        for(int i=0;i<5;i++) S.bst[i]=index[i]<0?NULL:&q->programs[index[i]];
-        S.prog=bind_stages(NULL,0);
-    }
+    for(int i=0;i<5;i++) bst[i]=index[i]<0?NULL:&q->programs[index[i]];
+    if(owns_gfx) S.prog=bind_stages(NULL,0); // Saved queues resolve the composite on restore.
     S.cprog=index[5]<0?NULL:&q->programs[index[5]];
     S.rprog=index[6]<0?NULL:&q->programs[index[6]];
     if(owns_gfx) args_dirty_all(); else queue_dirty_comp();
@@ -21141,7 +21200,12 @@ void mtl_queue_activate(uint64_t serial) {   // caller holds the submission lock
         g_active_queue->rc_skip = g_rc_skip;
     }
     if (!is_new && q->gfx_inited) { S = q->s; R = q->r; g_rc_skip = q->rc_skip; prog_resolve(); }
-    else { state_reset(); memset(&R, 0, sizeof R); q->gfx_inited = 1; }
+    else {
+        state_reset(); memset(&R, 0, sizeof R);
+        // A compute-only queue can outlive the graphics owner without ever initializing graphics.
+        if (!is_new) { queue_comp_copy(&S, &q->s); g_rc_skip = q->rc_skip; }
+        q->gfx_inited = 1;
+    }
     q->has_gfx = 1;
     g_active_queue = q; g_gfx_owner = q; g_pso_dirty = g_dss_dirty = 1; state_restore_caches();
 }
@@ -21157,7 +21221,7 @@ void mtl_queue_forget(uint64_t serial) {   // caller holds the submission lock
             g_gfx_owner->s = S; g_gfx_owner->r = R;
         }
         if (g_active_queue == q) g_active_queue = NULL;
-        if (g_gfx_owner == q) g_gfx_owner = NULL;
+        g_gfx_owner = NULL; // Reset discards the live S/R even when only the compute queue went away.
         state_reset(); memset(&R, 0, sizeof R);
         if (g_active_queue) { queue_comp_copy(&S, &g_active_queue->s); g_rc_skip = g_active_queue->rc_skip; }
     }
@@ -27612,7 +27676,7 @@ static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *> 
     if (key.length > 4 && [key hasSuffix:@"_bgv"]) {
         if (stage != 0) return 1;
         NSString *st = shmap_stage_only([key substringToIndex:key.length - 4]);
-        if ([st isEqualToString:@"geometry"]) return 0;
+        if ([st isEqualToString:@SHMAP_GEOMETRY_STAGE]) return 0;
         if (!st && ![stale containsObject:key]) { [stale addObject:key]; g_warm_skip_stale++; }
         return 1;
     }
@@ -34892,8 +34956,7 @@ static int sd_scissor_full(const tex_t *t, const view_t *v, int hv, int has_sc, 
 }
 static int sd_sub_covers(const sd_att *sd, const tex_t *rt, const view_t *v, int hv) {
     if (!rt || !sd->ov_ok || !rt->pool || rt->pool != sd->tex.pool || rt->off != sd->tex.off) return 0;
-    int fmt_ok = (rt->d.format == sd->tex.d.format) || (!sd->depth && rt->L.size == sd->tex.L.size && !fmt_compressed(rt->d.format) && !fmt_compressed(sd->tex.d.format));
-    if (!fmt_ok || rt->d.target != sd->tex.d.target
+    if (rt->d.format != sd->tex.d.format || rt->d.target != sd->tex.d.target
         || rt->d.width != sd->tex.d.width || rt->d.height != sd->tex.d.height
         || rt->d.depth != sd->tex.d.depth || rt->d.levels != sd->tex.d.levels
         || rt->d.samples != sd->tex.d.samples) return 0;
@@ -35111,7 +35174,7 @@ static inline void sd_apply_bind_op(sd_scan_st *st, uint32_t op, const void *a, 
             break;
         case OP_BIND_PROGRAM: {
             const p_bind_program *bp = a;
-            for (int s = 0; s < 5; s++) if (bp->stages & (1u << s)) st->bst[s] = bp->prog;
+            bst_apply_bind(st->bst, bp);
             if (bp->stages & 0x20) st->bst[5] = bp->prog;
             break;
         }
@@ -35716,6 +35779,7 @@ static void sd_dead_store_scan(void) {
 }
 static void sd_finish(void) {
     if (!g_nsd) return;
+    uint32_t dead_mask = 0;
     if (!srg_apply_dead_store()) sd_dead_store_scan();
     // Unchanged, loaded attachments already have their content in memory. Their proof depends only on writes in this pass, independently of future bindless readers or the optional lookahead.
     for (int i = 0; i < g_nsd; i++) sd_need(&g_sd[i], 6);   // Pass ended outside the list / index unavailable: always write back
@@ -35731,6 +35795,7 @@ static void sd_finish(void) {
         int disc_dead = t->discarded != 0;
         int ov_dead = t->state == 2;
         int dead = (udc_dead || img_dead || disc_dead || ov_dead || t->mless) && !(ds_store && t->depth && t->fam_tex == ds_tex);
+        if (dead) dead_mask |= t->depth == 1 ? AD_MASK_DEPTH : t->depth == 2 ? AD_MASK_STENCIL : 1u << t->idx;
         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
         if (!t->mless) { if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx]; }
         if (t->wrote || disc_dead) fb_snap_invalidate(t->ser);   // a closed pass that wrote or discarded this target makes any pre-pass snapshot stale
@@ -35743,6 +35808,7 @@ static void sd_finish(void) {
         PD("Z %llu %s ser=%llu lv%u sl%u %s why=%d by=%s slot=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, dead ? "dontcare" : "store", dead ? 0 : t->why, t->why == 1 && t->wkey ? t->wkey : "-", t->wslot);
         PD("U %llu %s ser=%llu lv%u sl%u runtime=%s reason=%s state=%d load=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, t->wrote ? "written" : "unwritten", t->wwhy == 1 ? "image_write" : t->wwhy == 2 ? "color_write_mask" : t->wwhy == 4 ? "depth_write" : t->wwhy == 5 ? "stencil_write" : "none", t->state, t->load);
     }
+    ad_finish_notes(dead_mask);
     g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = 0;
 }
 // Continue scanning in real replay order: current list -> callers at each level (return stack from the top down) -> remaining handles of this submit; the render pass necessarily ends when the submit ends (rp_flush before commit)
@@ -35870,8 +35936,7 @@ static inline void state_bind_program(const void *a) {
         }
     }
     if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; args_dirty(5); }
-    int gbits = gfx_stage_bits(bp_->stages);
-    if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
+    if (__builtin_expect(gfx_stage_bits(bp_->stages) != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, bp_->stages); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
 }
 static int state_op(uint32_t op, const void *a) {
     switch (op) {
@@ -37398,6 +37463,8 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
     int dsr_bad = sh->rf.dyn || sh->rf.pool || sh->rf.htab;
     int fb_ok = !(sh->rf.dyn || sh->rf.pool || sh->rf.htab);
     uint32_t rg_tm = 0;
+    uint16_t rg_sb = 0;
+    int rg_complex = 0;
     uint8_t tidx[NVN_REFL_MAXB], bidx[NVN_REFL_MAXB], didx[NVN_REFL_MAXB];
     for (int i = 0; i < sh->rf.nb && i < NVN_REFL_MAXB; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
@@ -37453,7 +37520,11 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
                 break;
             default: break;
         }
-        if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM) unk = 1;
+        if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM) {
+            unk = 1;
+            if (b->kind == NVN_RB_SBUFP && b->reg < 16 && !b->rw) rg_sb |= (uint16_t)(1u << b->reg);
+            else rg_complex = 1;
+        }
     }
     size_t sz = (size_t)(n + m + dn);
     uint8_t *buf = sz ? realloc(sh->lists_buf, sz) : sh->lists_buf;
@@ -37471,6 +37542,8 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
     sh->dsr_ubo_mask = dsr_um; sh->dsr_ubo_bad = (uint8_t)dsr_bad;
     sh->fb_texu_mask = fb_um; sh->fb_texu_ok = (uint8_t)fb_ok; sh->ab_gmem_cb_mask = gcb;
     sh->rg_tex_mask = rg_tm;
+    sh->rg_ssbo_mask = rg_sb;
+    sh->rg_complex_buf = (uint8_t)rg_complex;
     __atomic_store_n(&sh->lists_nb, (int16_t)(sh->rf.nb + 1), __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&g_sh_lists_lock);
 }
@@ -39090,7 +39163,10 @@ static void lc_take(NvProg *pr) {
         cmask = (uint8_t)((chm | (chm >> 12)) & 0xffu);
     }
     lc_take_rt(cmask);
-    if (deferred_unknown && g_nlc) lc_land_before_bar();
+    // A later pool read would materialize these same clears mid-encoder,
+    // spilling the current attachments and introducing a new heap writer.
+    // Take matching loads first. Never move a clear across its barrier.
+    if (g_nlc && (deferred_unknown || srg_late_pool(g_exec_cur))) lc_land_before_bar();
 }
 // The operations a waiting clear can wait across: they neither read nor write textures (in selective mode, dispatch and copy_t2t resolve their own conflicting clears)
 static int lc_keeps(uint32_t op) {
@@ -39385,7 +39461,8 @@ static void ad_flush_mid(int why, __unsafe_unretained NvShader *sh) {
     if (why == 1) g_ad_mid++; else g_ad_mid_bl++;
     PD("A %llu alias: mid-pass flush before a draw (%s), sh=%.16s", (unsigned long long)g_stat_pass, why == 1 ? "a slot texture on a heap another texture wrote" : "a texture or write the host cannot name", sh ? sh->key : "-");
     [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
-    g_ad_flushed = 1; g_ad_entry_dirty = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); ad_clear(); if (g_ad_pd) ad_note(g_ad_pd, g_ad_mask);   // the pass's own stores are still to come
+    g_ad_flushed = 1; g_ad_entry_dirty = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); ad_clear();
+    if (g_ad_pd) ad_note(g_ad_pd, g_ad_mask & ~g_ad_pending);   // pending heap stores are published by sd_finish
 }
 static int ad_sh_sbuf_needs_alias(__unsafe_unretained NvShader *sh, int st) {
     if (!sh) return 0;
@@ -43793,15 +43870,6 @@ static int bst_splits_sub_rt(const prog_t *const bst[5]) {
         if (sh_splits_sub_rt(np->sh[st], st, fm, narrow)) return 1;
     }
     return 0;
-}
-static void bst_apply_bind(const prog_t *bst[5], const p_bind_program *bp) {
-    int sb = gfx_stage_bits(bp->stages);
-    if (bp->prog && (sb & 1)) {
-        __unsafe_unretained NvProg *np = bp->prog->serial ? serial_get(bp->prog->serial) : nil;
-        uint8_t m = np ? np->stages : 0;
-        if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) sb &= ~1;
-    }
-    for (int st = 0; st < 5; st++) if (sb >> st & 1) bst[st] = bp->prog;
 }
 // Bounded, zero-malloc lookahead when opening a color-only pass ([C]): if an upcoming OP_SET_RT binds
 // the same color targets (or a leading prefix of them) plus a compatible depth target D (without clearing D

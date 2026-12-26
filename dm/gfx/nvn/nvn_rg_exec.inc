@@ -22,18 +22,40 @@ static int g_srg_next_cmd;
 static uint64_t g_srg_built_queue;
 static uint64_t g_srg_built_reg_gen;
 static uint64_t g_srg_built_ser_gen;
-static uint64_t g_srg_built_prog_gen, g_srg_built_pool_gen, g_srg_built_sp_gen;
+static uint64_t g_srg_built_prog_gen, g_srg_built_pool_gen, g_srg_built_sp_gen, g_srg_built_buftex_gen;
 static uint64_t g_srg_built_frame;
 static int g_srg_built_global_aliases;
+
+// Negative membership filter for the queued suffix. A collision simply
+// forces a new walk. Unresolved/bindless reads and lost journal entries
+// cannot prove that a new registration is unrelated.
+static uint64_t g_srg_batch_tids[64];
+static int srg_batch_reg_current(uint64_t reg_g) {
+    if (reg_g == g_srg_built_reg_gen) return 1;
+    if (reg_g - g_srg_built_reg_gen > REG_LOG) return 0;
+    for (uint32_t i = 0; i < g_srg.n_nodes; ++i)
+        if (g_srg.nodes[i].flags & (NVN_RG_NF_OPAQUE_READ | NVN_RG_NF_OPAQUE_WRITE)) return 0;
+    for (uint64_t g = g_srg_built_reg_gen; g != reg_g;) {
+        int tid, kind;
+        if (!reg_read(++g, &tid, &kind) || kind == REG_POOL || tid < 0) return 0;
+        if (!kind && (g_srg_batch_tids[(tid >> 6) & 63] & (1ull << (tid & 63)))) return 0;
+    }
+    g_srg_built_reg_gen = reg_g;
+    return 1;
+}
 
 // Serial ownership, descriptor registration, sparse mappings and pool topology
 // change independently. Never infer identity from the number of live pools.
 static uint64_t g_srg_meta_sp_gen = UINT64_MAX;
 static struct srg_buf_topology {
-    uint64_t pool, sparse;
+    uint64_t pool, sparse, buftex_gen;
     unsigned big, chunked, rows, overlapping, buftex, aliases;
 } g_srg_buf_topology;
 static uint64_t g_srg_cur_ser_gen;
+static uint64_t g_srg_changed[4096];
+static inline int srg_serial_current(uint64_t serial, uint64_t stamp, int volatile_heap) {
+    return stamp == g_srg_cur_ser_gen || (!volatile_heap && stamp >= g_srg_changed[serial & 4095]);
+}
 static int      g_srg_meta_aliases = -1;
 static uint32_t g_srg_sp_mgen = 1;
 static uint32_t g_srg_buf_meta_gen = 1;
@@ -42,7 +64,7 @@ static struct { uint64_t ser, gen; __weak NvProg *program; } g_srg_prog_cache[10
 static struct {
     uint32_t sp_mgen;
     uint64_t res_epoch;
-    uint64_t ser_g, reg_g;
+    uint64_t ser_g;
     int32_t  tid;
     int32_t  res_id;
     uint8_t  ok;
@@ -72,13 +94,37 @@ static struct {
     int32_t  res_id;
     uint8_t  is_sparse, is_aliased;
 } g_srg_buf_page_cache[4096];
-static struct { uint32_t gen; int32_t res_id; uint32_t acc; } g_srg_edge_seen[256];
-static int32_t g_srg_edge_node = NVN_RG_NODE_NONE;
-static uint32_t g_srg_edge_gen;
+// Only registrations of this texture ID can invalidate the saved guest
+// descriptor. The journal includes removals even when tid_ser stays the
+// same. A racing writer or a wrapped journal invalidates the cache in full.
+static uint64_t g_srg_reg_seen;
+static void srg_sync_registrations(uint64_t reg_g) {
+    int known = reg_g - g_srg_reg_seen <= REG_LOG;
+    for (uint64_t g = g_srg_reg_seen; known && g != reg_g;) {
+        int tid, kind;
+        known = reg_read(++g, &tid, &kind) && kind != REG_POOL;
+        if (known && !kind && tid >= 0) g_srg_tid_cache[(unsigned)tid & 8191u].ok = 0;
+    }
+    if (!known && ++g_srg_sp_mgen == 0) {
+        memset(g_srg_tid_cache, 0, sizeof g_srg_tid_cache);
+        memset(g_srg_tex_cache, 0, sizeof g_srg_tex_cache);
+        g_srg_sp_mgen = 1;
+    }
+    g_srg_reg_seen = reg_g;
+}
 
 static void srg_refresh_meta_gens(uint64_t ser_g, uint64_t sp_g, uint64_t pool_g, int global_aliases) {
+    // A replacement may turn an ordinary texture into an alias even if its
+    // TID and serial stay fixed. A lost note expires every descriptor.
+    int known = ser_g - g_srg_cur_ser_gen <= SER_LOG;
+    for (uint64_t g = g_srg_cur_ser_gen; known && g != ser_g;) {
+        uint64_t serial;
+        known = own_note_at(++g, &serial);
+        if (known && serial) g_srg_changed[serial & 4095] = g;
+    }
     g_srg_cur_ser_gen = ser_g;
-    if (sp_g != g_srg_meta_sp_gen || global_aliases != g_srg_meta_aliases) {
+    if (!known || sp_g != g_srg_meta_sp_gen || global_aliases != g_srg_meta_aliases
+        || pool_g != g_srg_buf_topology.pool) {
         g_srg_meta_sp_gen = sp_g;
         g_srg_meta_aliases = global_aliases;
         if (++g_srg_sp_mgen == 0u) {
@@ -88,7 +134,8 @@ static void srg_refresh_meta_gens(uint64_t ser_g, uint64_t sp_g, uint64_t pool_g
         }
     }
     struct srg_buf_topology topology = {
-        pool_g, sp_g, atomic_load_explicit(&g_big_n, memory_order_relaxed),
+        pool_g, sp_g, atomic_load_explicit(&g_buftex_gen, memory_order_acquire),
+        atomic_load_explicit(&g_big_n, memory_order_relaxed),
         atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed),
         atomic_load_explicit(&g_rows_alias_n, memory_order_relaxed),
         atomic_load_explicit(&g_pool_overlap_n, memory_order_relaxed),
@@ -225,6 +272,15 @@ static void srg_log_stat(void) {
          (unsigned long long)hskip, (unsigned long long)hext,
          (unsigned long long)an, (unsigned long long)ak,
          (unsigned long long)pde, pdeb / 1048576.0, (unsigned long long)pdr, pdrb / 1048576.0);
+    uint64_t solve = g_srg_stats.solve_ns - prev.solve_ns;
+    MLOG("[rg-prof] us/sub walk=%.1f solve=%.1f | compute_only=%llu queued=%llu reused=%llu ops=%llu edges=%llu res=%llu",
+         (ns - solve) / (subs * 1e3), solve / (subs * 1e3),
+         (unsigned long long)(g_srg_stats.compute_only - prev.compute_only),
+         (unsigned long long)(g_srg_stats.queued - prev.queued),
+         (unsigned long long)(g_srg_stats.reused - prev.reused),
+         (unsigned long long)(g_srg_stats.ops_walked - prev.ops_walked),
+         (unsigned long long)(g_srg_stats.edges_built - prev.edges_built),
+         (unsigned long long)(g_srg_stats.resources_built - prev.resources_built));
     prev = g_srg_stats;
 }
 
@@ -233,27 +289,6 @@ static void srg_log_stat(void) {
 static inline uint64_t srg_hash_mix(uint64_t h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     return h;
-}
-
-static inline void srg_add_edge_dedup(int32_t node_idx, int32_t res_id, uint32_t acc) {
-    if (node_idx < 0 || res_id < 0) return;
-    if (node_idx != g_srg_edge_node) {
-        g_srg_edge_node = node_idx;
-        if (++g_srg_edge_gen == 0u) {
-            memset(g_srg_edge_seen, 0, sizeof g_srg_edge_seen);
-            g_srg_edge_gen = 1u;
-        }
-    }
-    uint32_t slot = ((uint32_t)res_id * 2654435761u ^ (acc * 40503u)) & 255u;
-    if (g_srg_edge_seen[slot].gen == g_srg_edge_gen
-        && g_srg_edge_seen[slot].res_id == res_id
-        && (g_srg_edge_seen[slot].acc & acc) == acc) {
-        return;
-    }
-    g_srg_edge_seen[slot].gen = g_srg_edge_gen;
-    g_srg_edge_seen[slot].res_id = res_id;
-    g_srg_edge_seen[slot].acc = acc;
-    nvn_rg_add_edge(&g_srg, node_idx, res_id, acc);
 }
 
 // own_peek_ref returns a borrowed pointer. Acquire the strong reference under
@@ -280,6 +315,29 @@ static NvProg *srg_peek_prog_ref(uint64_t ser) {
     return pr;
 }
 
+// Most draws alternate among a small set of programs. Hold each of these
+// once for the walk, so a change of stage does not require another weak
+// load, retain and release. A collision uses an owned per-stage slot. No
+// entry can evict a program still in use by another stage.
+typedef struct {
+    uint64_t serial[64], gen[64];
+    NvProg *__strong program[64], *__strong collision[5];
+} srg_programs;
+static inline void *srg_walk_program(srg_programs *refs, uint64_t ser, unsigned stage) {
+    unsigned slot = (unsigned)(ser * 0x9e3779b97f4a7c15ull >> 58);
+    uint64_t gen = atomic_load_explicit(&g_prog_ser_gen, memory_order_acquire);
+    if (refs->serial[slot] == ser && refs->gen[slot] == gen)
+        return (__bridge void *)refs->program[slot];
+    if (!refs->serial[slot]) {
+        refs->program[slot] = srg_peek_prog_ref(ser);
+        refs->serial[slot] = ser;
+        refs->gen[slot] = gen;
+        return (__bridge void *)refs->program[slot];
+    }
+    refs->collision[stage] = srg_peek_prog_ref(ser);
+    return (__bridge void *)refs->collision[stage];
+}
+
 static id<MTLTexture> srg_peek_texture(uint64_t ser, int *packaged) {
     id obj = srg_peek_object(ser);
     *packaged = [obj isKindOfClass:[NvPkg class]];
@@ -289,7 +347,7 @@ static id<MTLTexture> srg_peek_texture(uint64_t ser, int *packaged) {
         if (pk->sparse || pk->retired) return nil;
         obj = pk->view ?: pk->tex;
     }
-    return [obj conformsToProtocol:@protocol(MTLTexture)] ? obj : nil;
+    return is_mtl_tex_fast(obj) ? obj : nil;
 }
 
 // All guest pool dereferences for a registered texture happen while g_rmu
@@ -345,7 +403,10 @@ static void srg_classify_tex(const tex_t *t, uint32_t lv, uint32_t sl, uint32_t 
                 && r.nl == 1u;
     int packaged = 0;
     id<MTLTexture> mt = srg_peek_texture(t->serial, &packaged);
-    uint8_t alias_vol = !mt || packaged;
+    // A package uploaded from guest storage already uses the catch-all
+    // alias domain and cannot prove an overwrite. Rotating its private
+    // upload texture changes no graph fact. Its own serial is still checked.
+    uint8_t alias_vol = !mt || (packaged && !from_stor);
     if (!mt) {
         r.is_opaque = 1;
         r.is_aliased = 1;
@@ -368,6 +429,8 @@ static void srg_classify_tex(const tex_t *t, uint32_t lv, uint32_t sl, uint32_t 
                 if (owner) {
                     r.is_aliased = 1;
                     r.alias_group = (uint64_t)(uintptr_t)owner;
+                    r.metal_root = ((__bridge id<MTLTexture>)base).gpuResourceID._impl;
+                    alias_vol = 1;   // replacing a serial can change the root without changing its heap
                 } else if (mt.heap || mt.parentTexture) {
                     // A recycled single-tenant heap can gain a second tenant.
                     alias_vol = 1;
@@ -396,7 +459,7 @@ static int32_t srg_intern_tex(const tex_t *t, const view_t *v, int hv, uint8_t d
             && g_srg_tex_cache[slot].lv == lv && g_srg_tex_cache[slot].sl == sl
             && g_srg_tex_cache[slot].nl == nl && g_srg_tex_cache[slot].fmt == fmt
             && g_srg_tex_cache[slot].dp == depth_plane
-            && (!g_srg_tex_cache[slot].alias_vol || g_srg_tex_cache[slot].ser_g == g_srg_cur_ser_gen)) {
+            && srg_serial_current(t->serial, g_srg_tex_cache[slot].ser_g, g_srg_tex_cache[slot].alias_vol)) {
             if (out_ov_ok) *out_ov_ok = g_srg_tex_cache[slot].ov_ok;
             if (g_srg_tex_cache[slot].res_epoch == g_srg.epoch) return g_srg_tex_cache[slot].res_id;
             int32_t rid = nvn_rg_intern_res(&g_srg, &g_srg_tex_cache[slot].r);
@@ -429,7 +492,40 @@ static int32_t srg_intern_tex(const tex_t *t, const view_t *v, int hv, uint8_t d
     return rid;
 }
 
-static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, int coarsen_16k);
+static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, int coarsen_64k);
+
+// A negative result applies to every contained slice. Positive results
+// still need the exact range for SSBOs, copies and compute dependencies.
+static inline uint32_t srg_page_screen(uint64_t pg, uint64_t lo, uint64_t hi, uint64_t pool_gen, int global_aliases) {
+    uint64_t clo = pg << 16, chi = MIN(UINT64_MAX - clo, 0x10000ull) + clo;
+    uint64_t span_lo, span_hi, first = MAX(clo, lo), last = MIN(chi, hi);
+    uint32_t slot = (uint32_t)(pg ^ (pg >> 12)) & 4095u;
+    if (g_srg_buf_page_cache[slot].bmgen != g_srg_buf_meta_gen || g_srg_buf_page_cache[slot].page != pg
+        || g_srg_buf_page_cache[slot].pool_gen != pool_gen
+        || first < g_srg_buf_page_cache[slot].lo || last > g_srg_buf_page_cache[slot].hi) {
+        // Only reuse a screen that contains the entire requested slice.
+        // Two pools on the same page can have different alias status.
+        if (dsr_pool_span(first, &span_lo, &span_hi) && last <= span_hi) {
+            clo = MAX(clo, span_lo);
+            chi = MIN(chi, span_hi);
+        }
+        uint8_t sp = (uint8_t)(nvn_sparse_alias(clo, chi) != 0);
+        uint8_t al = sp;
+        if (!al && global_aliases) {
+            al = (uint8_t)(range_has_alias_buf(clo, chi) || buftex_overlaps(clo, chi));
+        }
+        g_srg_buf_page_cache[slot].bmgen = g_srg_buf_meta_gen;
+        g_srg_buf_page_cache[slot].res_epoch = 0;
+        g_srg_buf_page_cache[slot].page = pg;
+        g_srg_buf_page_cache[slot].pool_gen = pool_gen;
+        g_srg_buf_page_cache[slot].lo = clo;
+        g_srg_buf_page_cache[slot].hi = chi;
+        g_srg_buf_page_cache[slot].res_id = NVN_RG_RES_NONE;
+        g_srg_buf_page_cache[slot].is_sparse = sp;
+        g_srg_buf_page_cache[slot].is_aliased = al;
+    }
+    return slot;
+}
 
 // Fast 64 KB page-granularity alias screen & edge emission for read-only graphics UBOs (CBUF/UBOP).
 // Caches both alias status AND per-epoch res_id per 64 KB page so hot dynamic UBO rings pay one
@@ -442,39 +538,13 @@ static inline void srg_ubo_emit_if_aliased(int32_t node_idx, uint64_t addr, uint
     if (p1 - p0 > 8ull) {
         int32_t rid = srg_intern_buf(lo, size, global_aliases, 1);
         if (rid >= 0 && (g_srg.res[rid].is_aliased || g_srg.res[rid].is_sparse)) {
-            srg_add_edge_dedup(node_idx, rid, NVN_RG_ACC_READ | NVN_RG_ACC_ALIAS_READ);
+            nvn_rg_add_edge(&g_srg, node_idx, rid, NVN_RG_ACC_READ | NVN_RG_ACC_ALIAS_READ);
         }
         return;
     }
     uint64_t pool_gen = pool_gen_cur();
     for (uint64_t pg = p0; pg <= p1; pg++) {
-        uint64_t clo = pg << 16, chi = MIN(UINT64_MAX - clo, 0x10000ull) + clo;
-        uint64_t span_lo, span_hi, first = MAX(clo, lo), last = MIN(chi, hi);
-        // Keep a page local to its pool. For an access spanning two pools,
-        // screen the whole page so neither half can hide an alias.
-        if (dsr_pool_span(first, &span_lo, &span_hi) && last <= span_hi) {
-            clo = MAX(clo, span_lo);
-            chi = MIN(chi, span_hi);
-        }
-        uint32_t slot = (uint32_t)(pg ^ (pg >> 12)) & 4095u;
-        if (g_srg_buf_page_cache[slot].bmgen != g_srg_buf_meta_gen || g_srg_buf_page_cache[slot].page != pg
-            || g_srg_buf_page_cache[slot].pool_gen != pool_gen
-            || g_srg_buf_page_cache[slot].lo != clo || g_srg_buf_page_cache[slot].hi != chi) {
-            uint8_t sp = (uint8_t)(nvn_sparse_alias(clo, chi) != 0);
-            uint8_t al = sp;
-            if (!al && global_aliases) {
-                al = (uint8_t)(range_has_alias_buf(clo, chi) || buftex_overlaps(clo, chi));
-            }
-            g_srg_buf_page_cache[slot].bmgen = g_srg_buf_meta_gen;
-            g_srg_buf_page_cache[slot].res_epoch = 0;
-            g_srg_buf_page_cache[slot].page = pg;
-            g_srg_buf_page_cache[slot].pool_gen = pool_gen;
-            g_srg_buf_page_cache[slot].lo = clo;
-            g_srg_buf_page_cache[slot].hi = chi;
-            g_srg_buf_page_cache[slot].res_id = NVN_RG_RES_NONE;
-            g_srg_buf_page_cache[slot].is_sparse = sp;
-            g_srg_buf_page_cache[slot].is_aliased = al;
-        }
+        uint32_t slot = srg_page_screen(pg, lo, hi, pool_gen, global_aliases);
         if (!g_srg_buf_page_cache[slot].is_aliased) continue;
         int32_t rid;
         if (g_srg_buf_page_cache[slot].res_epoch == g_srg.epoch) {
@@ -483,19 +553,19 @@ static inline void srg_ubo_emit_if_aliased(int32_t node_idx, uint64_t addr, uint
             nvn_rg_res_t r;
             memset(&r, 0, sizeof r);
             r.kind = NVN_RG_RES_BUF;
-            r.mem_lo = clo;
-            r.mem_hi = chi;
+            r.mem_lo = g_srg_buf_page_cache[slot].lo;
+            r.mem_hi = g_srg_buf_page_cache[slot].hi;
             r.is_sparse = g_srg_buf_page_cache[slot].is_sparse;
             r.is_aliased = 1;
             rid = nvn_rg_intern_res(&g_srg, &r);
             g_srg_buf_page_cache[slot].res_epoch = g_srg.epoch;
             g_srg_buf_page_cache[slot].res_id = rid;
         }
-        if (rid >= 0) srg_add_edge_dedup(node_idx, rid, NVN_RG_ACC_READ | NVN_RG_ACC_ALIAS_READ);
+        if (rid >= 0) nvn_rg_add_edge(&g_srg, node_idx, rid, NVN_RG_ACC_READ | NVN_RG_ACC_ALIAS_READ);
     }
 }
 
-static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, int coarsen_16k) {
+static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, int coarsen_64k) {
     if (!addr) return NVN_RG_RES_NONE;
     uint64_t lo = addr, hi = 0;
     if (size && size <= UINT64_MAX - lo) {
@@ -505,11 +575,12 @@ static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, 
         if (dsr_pool_span(lo, &plo, &phi) && phi > lo) hi = phi;
         else hi = lo + 16ull;
     }
-    if (coarsen_16k) {
+    if (coarsen_64k) {
         lo &= ~0xFFFFULL;
         hi = (hi <= UINT64_MAX - 0xFFFFULL) ? ((hi + 0xFFFFULL) & ~0xFFFFULL) : UINT64_MAX;
     }
-    uint32_t slot = (uint32_t)srg_hash_mix(lo, hi) & 1023u;
+    // Most addresses are aligned, often to a whole page.
+    uint32_t slot = (uint32_t)(((lo >> 4) ^ (lo >> 16) ^ (lo >> 25) ^ (hi - lo)) * 2654435761u) >> 22;
     if (g_srg_buf_cache[slot].bmgen == g_srg_buf_meta_gen
         && g_srg_buf_cache[slot].lo == lo && g_srg_buf_cache[slot].hi == hi) {
         if (g_srg_buf_cache[slot].res_epoch == g_srg.epoch) return g_srg_buf_cache[slot].res_id;
@@ -530,9 +601,15 @@ static int32_t srg_intern_buf(uint64_t addr, uint64_t size, int global_aliases, 
     r.kind = NVN_RG_RES_BUF;
     r.mem_lo = lo;
     r.mem_hi = hi;
-    r.is_sparse = (uint8_t)(nvn_sparse_alias(lo, hi) != 0);
-    if (global_aliases) {
-        r.is_aliased = (uint8_t)(r.is_sparse || range_has_alias_buf(lo, hi) || buftex_overlaps(lo, hi));
+    int clean = 0;
+    if (global_aliases && hi > lo && (lo >> 16) == ((hi - 1) >> 16)) {
+        uint32_t page = srg_page_screen(lo >> 16, lo, hi, pool_gen_cur(), global_aliases);
+        clean = !g_srg_buf_page_cache[page].is_aliased;
+    }
+    if (!clean) {
+        r.is_sparse = (uint8_t)(nvn_sparse_alias(lo, hi) != 0);
+        if (global_aliases)
+            r.is_aliased = (uint8_t)(r.is_sparse || range_has_alias_buf(lo, hi) || buftex_overlaps(lo, hi));
     }
     int32_t rid = nvn_rg_intern_res(&g_srg, &r);
     if (rid >= 0) {
@@ -563,12 +640,17 @@ static uint64_t srg_compute_rt_hash(const nvn_rg_node_t *nd) {
 // participates in a hit, even when that serial has not changed.
 static int srg_add_tid_edge(sd_scan_st *st, int32_t node_idx, int tid, uint32_t acc,
                             int global_aliases, int *out_rid) {
-    (void)st;
+    if (g_srg_ncmds > 1) {
+        // An absent slot zero depends on the active pool's base ID too.
+        unsigned id = (unsigned)(tid < 0 && st ? st->tex_base : tid);
+        g_srg_batch_tids[(id >> 6) & 63] |= 1ull << (id & 63);
+    }
     if (tid < 0) { if (out_rid) *out_rid = NVN_RG_RES_NONE; return 1; }
     uint32_t slot = (uint32_t)tid & 8191u;
     int32_t rid = NVN_RG_RES_NONE;
     int ok = 0;
     uint64_t reg_g = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
+    if (__builtin_expect(g_srg_reg_seen != reg_g, 0)) srg_sync_registrations(reg_g);
     uint64_t live_ser = tid_ser(tid);
     if (live_ser == 0) {
         if (out_rid) *out_rid = NVN_RG_RES_NONE;
@@ -576,8 +658,8 @@ static int srg_add_tid_edge(sd_scan_st *st, int32_t node_idx, int tid, uint32_t 
     }
     if (g_srg_tid_cache[slot].sp_mgen == g_srg_sp_mgen
         && g_srg_tid_cache[slot].tid == tid && g_srg_tid_cache[slot].ok
-        && g_srg_tid_cache[slot].r.serial == live_ser && g_srg_tid_cache[slot].reg_g == reg_g
-        && (!g_srg_tid_cache[slot].alias_vol || g_srg_tid_cache[slot].ser_g == g_srg_cur_ser_gen)) {
+        && g_srg_tid_cache[slot].r.serial == live_ser
+        && srg_serial_current(live_ser, g_srg_tid_cache[slot].ser_g, g_srg_tid_cache[slot].alias_vol)) {
         ok = 1;
         if (g_srg_tid_cache[slot].res_epoch == g_srg.epoch) {
             rid = g_srg_tid_cache[slot].res_id;
@@ -612,7 +694,6 @@ static int srg_add_tid_edge(sd_scan_st *st, int32_t node_idx, int tid, uint32_t 
         g_srg_tid_cache[slot].sp_mgen = g_srg_sp_mgen;
         g_srg_tid_cache[slot].res_epoch = g_srg.epoch;
         g_srg_tid_cache[slot].ser_g = g_srg_cur_ser_gen;
-        g_srg_tid_cache[slot].reg_g = reg_g;
         g_srg_tid_cache[slot].tid = tid;
         g_srg_tid_cache[slot].res_id = rid;
         g_srg_tid_cache[slot].ok = (uint8_t)ok;
@@ -628,7 +709,7 @@ static int srg_add_tid_edge(sd_scan_st *st, int32_t node_idx, int tid, uint32_t 
         if (acc & NVN_RG_ACC_READ) acc |= NVN_RG_ACC_ALIAS_READ;
         if (acc & NVN_RG_ACC_WRITE) acc |= NVN_RG_ACC_ALIAS_WRITE;
     }
-    srg_add_edge_dedup(node_idx, rid, acc);
+    nvn_rg_add_edge(&g_srg, node_idx, rid, acc);
     if (out_rid) *out_rid = rid;
     return 1;
 }
@@ -652,6 +733,35 @@ static void srg_add_stage_edges(sd_scan_st *st, int32_t node_idx, int st_idx,
         }
     }
     sh_lists(sh);
+    // For ordinary graphics bindings the masks already name the exact
+    // changed slots. Avoid walking every reflection record per dynamic UBO.
+    // The high bit also covers TEXA and indirect handles, which still need
+    // their full decoding below (including a low slot inside an array).
+    if (is_gfx && !sh->rg_complex_buf && !(sh->rg_tex_mask & (1u << 31))) {
+        const p_bind_buf *row = st->ubo_copied ? st->ubo[st_idx] : S.ubo[st_idx];
+        for (unsigned m = ubo_mask; m; m &= m - 1) {
+            const p_bind_buf *u = &row[__builtin_ctz(m)];
+            if (u->addr) srg_ubo_emit_if_aliased(node_idx, u->addr, u->size, global_aliases);
+        }
+        const p_bind_buf *ssbo = st->ssbo_copied ? st->ssbo[st_idx] : S.ssbo[st_idx];
+        for (unsigned m = ssbo_mask & sh->rg_ssbo_mask; m; m &= m - 1) {
+            const p_bind_buf *u = &ssbo[__builtin_ctz(m)];
+            if (!u->addr) continue;
+            int32_t rid = srg_intern_buf(u->addr, u->size, global_aliases, 0);
+            if (rid < 0) { nd->flags |= NVN_RG_NF_OPAQUE_READ; continue; }
+            const nvn_rg_res_t *r = &g_srg.res[rid];
+            nvn_rg_add_edge(&g_srg, node_idx, rid, NVN_RG_ACC_READ |
+                            (r->is_sparse || r->is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
+        }
+        if (!tex_slot_mask || kind > 2) return;
+        const uint64_t *tex = (st->tex_copied_mask >> st_idx & 1) ? st->tex[st_idx] : S.tex[st_idx];
+        for (unsigned m = tex_slot_mask; m; m &= m - 1) {
+            int tid = sd_bound_tex_id(st, sd_bound_handle(st, tex[__builtin_ctz(m)]));
+            if (!srg_add_tid_edge(st, node_idx, tid, NVN_RG_ACC_READ, global_aliases, NULL))
+                nd->flags |= NVN_RG_NF_OPAQUE_READ;
+        }
+        return;
+    }
     int need_bufs = is_gfx
         ? ((buf_alias_possible && (ubo_mask & sh->ab_gmem_cb_mask)) || (sh->has_unk_buf && (ssbo_mask != 0 || ubo_mask != 0)))
         : (sh->buf_n > 0);
@@ -670,7 +780,7 @@ static void srg_add_stage_edges(sd_scan_st *st, int32_t node_idx, int st_idx,
                             int32_t rid = srg_intern_buf(u->addr, u->size, global_aliases, 1);
                             if (rid >= 0) {
                                 uint32_t acc = NVN_RG_ACC_READ | (g_srg.res[rid].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u);
-                                srg_add_edge_dedup(node_idx, rid, acc);
+                                nvn_rg_add_edge(&g_srg, node_idx, rid, acc);
                             }
                         }
                     }
@@ -697,7 +807,7 @@ static void srg_add_stage_edges(sd_scan_st *st, int32_t node_idx, int st_idx,
                         if (g_srg.res[rid].is_aliased || g_srg.res[rid].is_sparse) {
                             acc |= NVN_RG_ACC_ALIAS_READ | (rw ? NVN_RG_ACC_ALIAS_WRITE : 0u);
                         }
-                        srg_add_edge_dedup(node_idx, rid, acc);
+                        nvn_rg_add_edge(&g_srg, node_idx, rid, acc);
                     } else {
                         nd->flags |= NVN_RG_NF_OPAQUE_READ | (rw ? NVN_RG_NF_OPAQUE_WRITE : 0u);
                     }
@@ -881,6 +991,21 @@ static int32_t srg_open_pass_node(const uint8_t *op_ptr, uint8_t call_depth, uin
     return pi;
 }
 
+// Only the vertex slot depends on the program's contents. Summarized
+// draws can skip shader inspection, so find the last effective vertex
+// bind when a draw needs it or the bounded list of candidates fills.
+enum { SRG_VS_BINDS = 32 };
+static uint8_t srg_bind_vertex(sd_scan_st *st, const prog_t **pending, unsigned count) {
+    while (count) {
+        const prog_t *p = pending[--count];
+        if (!effective_gfx_stages(p, 1)) continue;
+        if (st->bst[0] == p) return 0;
+        st->bst[0] = p;
+        return 1;
+    }
+    return 0;
+}
+
 // Single-pass submission ingestion: walks the entire submission (including OP_CALL, OP_JUMP, and
 // cross-submission g_rest lookahead) once, builds the Render Graph IR, and executes all 4 global solvers.
 // Consecutive command buffers already ingested via g_rest reuse the analyzed graph in O(1) without
@@ -909,13 +1034,16 @@ static void srg_ingest_submission(const uint8_t *entry) {
     int remaining = g_srg_ncmds - g_srg_next_cmd - 1;
     if (g_srg.valid && remaining >= 0 && remaining <= g_nrest && g_srg_cmds[g_srg_next_cmd] == entry
         && (!remaining || !memcmp(&g_srg_cmds[g_srg_next_cmd + 1], g_rest, (size_t)remaining * sizeof(*g_rest)))
-        && g_srg_built_queue == g_cur_serial && g_srg_built_reg_gen == reg_g
+        && g_srg_built_queue == g_cur_serial
         && g_srg_built_ser_gen == ser_g && g_srg_built_frame == frm
         && g_srg_built_prog_gen == prog_g && g_srg_built_pool_gen == pool_g && g_srg_built_sp_gen == sp_g
+        && g_srg_built_buftex_gen == atomic_load_explicit(&g_buftex_gen, memory_order_acquire)
         && g_srg_built_global_aliases == global_aliases
-        && (g_srg_ncmds - g_srg_next_cmd > 2 || g_nrest == 0)) {
+        && (g_srg_ncmds - g_srg_next_cmd > 2 || g_nrest == 0)
+        && srg_batch_reg_current(reg_g)) {
         if (g_enc) g_srg_cur_pass_node = NVN_RG_NODE_NONE;
         g_srg_next_cmd++;
+        g_srg_stats.reused++;
         return;
     }
 
@@ -929,12 +1057,12 @@ static void srg_ingest_submission(const uint8_t *entry) {
     srg_refresh_meta_gens(ser_g, sp_g, pool_g, global_aliases);
     int init_alias_dirty = g_srg_alias_dirty || g_ad_alias_all || g_ad_n > 0 || g_blit_alias;
     nvn_rg_reset(&g_srg, global_aliases, init_alias_dirty);
-    g_srg_edge_node = NVN_RG_NODE_NONE;
 
     g_srg_cmds[0] = entry;
     int nc = 1;
     for (int i = 0; i < g_nrest && i < 16; i++) g_srg_cmds[nc++] = (const uint8_t *)g_rest[i];
     g_srg_ncmds = nc;
+    if (nc > 1) memset(g_srg_batch_tids, 0, sizeof g_srg_batch_tids);
     g_srg_next_cmd = 1;
     g_srg_built_queue = g_cur_serial;
     g_srg_built_reg_gen = reg_g;
@@ -942,6 +1070,7 @@ static void srg_ingest_submission(const uint8_t *entry) {
     g_srg_built_prog_gen = prog_g;
     g_srg_built_pool_gen = pool_g;
     g_srg_built_sp_gen = sp_g;
+    g_srg_built_buftex_gen = g_srg_buf_topology.buftex_gen;
     g_srg_built_frame = frm;
     g_srg_built_global_aliases = global_aliases;
 
@@ -997,6 +1126,8 @@ static void srg_ingest_submission(const uint8_t *entry) {
     //   OP_BIND_PROGRAM switches within a pass never re-walk unchanged UBOs or texture slots!
     // - A new UBO address can name a different pool even within one 64 KB page.
     uint8_t prog_dirty_st = 0x1Fu;
+    const prog_t *pending_vs[SRG_VS_BINDS];
+    unsigned nvs = 0;
     uint16_t emitted_ubo[5] = {0};
     uint32_t emitted_tex_slots[5] = {0};
     uint16_t dirty_ssbo[5] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
@@ -1004,15 +1135,15 @@ static void srg_ingest_submission(const uint8_t *entry) {
     uint8_t bind_opaque_st = 0, img_opaque_st = 0;
     int pass_cw_dirty = 1, pass_ds_dirty = 1;
     int32_t copy_pass = NVN_RG_NODE_NONE;
-    NvProg *cached_pr[5] = {nil};
+    srg_programs refs = {0};
+    __unsafe_unretained NvProg *cached_pr[5] = {nil};
     __unsafe_unretained NvShader *cached_sh[5] = {nil};
     __unsafe_unretained NvShader *cached_fs = nil;
     uint16_t cached_texu_ubo[5] = {0};
     uint16_t cached_cb_mask[5] = {0};
     uint32_t cached_rg_tex_mask[5] = {0};
     uint8_t cached_has_unk_buf[5] = {0};
-    uint8_t cached_sh_opq_r[5] = {0};
-    uint8_t cached_sh_opq_w[5] = {0};
+    uint8_t active_st = 0, opaque_read_st = 0, opaque_write_st = 0, pool_st = 0;
     uint8_t cached_prog_opaque_st = 0;
     int cached_fs_known = 1;
     uint8_t cached_cw = 0;
@@ -1234,11 +1365,19 @@ static void srg_ingest_submission(const uint8_t *entry) {
             }
             case OP_BIND_PROGRAM: {
                 const p_bind_program *bp = a;
-                for (int s = 0; s < 5; s++) {
-                    if ((bp->stages & (1u << s)) && st.bst[s] != bp->prog) {
+                if (bp->stages & 1) {
+                    if (nvs == SRG_VS_BINDS) {
+                        prog_dirty_st |= srg_bind_vertex(&st, pending_vs, nvs);
+                        nvs = 0;
+                    }
+                    pending_vs[nvs++] = bp->prog;
+                }
+                for (unsigned m = effective_gfx_stages(bp->prog, bp->stages & ~1); m; m &= m - 1) {
+                    unsigned s = __builtin_ctz(m);
+                    if (st.bst[s] != bp->prog) {
                         st.bst[s] = bp->prog;
                         prog_dirty_st |= (uint8_t)(1u << s);
-                        if (s == 1) pass_cw_dirty = 1;
+                        if (s == 1 && (cur_pass < 0 || !(g_srg.nodes[cur_pass].flags & NVN_RG_NF_WIDE_READ))) pass_cw_dirty = 1;
                     }
                 }
                 if (bp->stages & 0x20) st.bst[5] = bp->prog;
@@ -1335,7 +1474,11 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     nd->flags |= NVN_RG_NF_SYNC_BARRIER;
                     nd->barrier_bits |= bits;
                     int order = (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT)) != 0;
-                    if ((nd->flags & NVN_RG_NF_SHADER_WRITE) && (order || (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT))) {
+                    if ((nd->flags & NVN_RG_NF_WIDE_READ) && (order || (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT))) {
+                        // An unknown write can split at this barrier, but is
+                        // not evidence that replay actually closes the pass.
+                        nd->flags |= NVN_RG_NF_MAY_SPLIT;
+                    } else if ((nd->flags & NVN_RG_NF_SHADER_WRITE) && (order || (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT))) {
                         SRG_CLOSE_PASS(p);
                         int32_t bn = nvn_rg_add_node(&g_srg, NVN_RG_NODE_SYNC, p, (uint8_t)cur.ret_n);
                         if (bn >= 0) {
@@ -1527,30 +1670,60 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     nd->scissor_bounded = 0;
                 }
 
+                // Mesh work may use translated stages absent from the bound
+                // program. Conditional and opaque regions cannot supply a
+                // complete static footprint either. Summarize them, bounding
+                // the work on high-fanout passes as well. A summarized tail
+                // may write any storage, including a future indirect handle.
+                // Keep shadow bindings current for the next pass and retain
+                // the exact depth, scissor and color-mask state below.
+                int summarized = (nd->flags & NVN_RG_NF_WIDE_READ) != 0;
+                const unsigned opaque_rw = NVN_RG_NF_OPAQUE_READ | NVN_RG_NF_OPAQUE_WRITE;
+                if (!summarized && ((nd->flags & (NVN_RG_NF_MESH_TASKS | NVN_RG_NF_TRANSFORM_FB)) ||
+                    (draw_ord > 1 && ((nd->flags & opaque_rw) == opaque_rw ||
+                                      (nd->flags & NVN_RG_NF_COND_UNKNOWN))) ||
+                    nd->edge_hi - nd->edge_lo >= 256)) {
+                    nd->flags |= NVN_RG_NF_WIDE_READ | NVN_RG_NF_OPAQUE_READ |
+                                 NVN_RG_NF_OPAQUE_WRITE;
+                    for (int i = 0; i < NVN_RG_MAX_ATT; ++i) nd->att[i].ov_ok = 0;
+                    st.dirty_all = 1;
+                    pass_cw_dirty = 1;
+                    summarized = 1;
+                }
+                if (summarized && (nd->flags & (NVN_RG_NF_LATE_POOL | NVN_RG_NF_MESH_TASKS |
+                                                NVN_RG_NF_TRANSFORM_FB | NVN_RG_NF_COND_UNKNOWN)))
+                    goto track_writes;
+
                 // Resolve bound shaders only for stages whose program pointer changed; cache per-stage
                 // binding masks (ab_gmem_cb_mask, rg_tex_mask, dsr_ubo_mask, has_unk_buf, opaque flags).
+                if (nvs) {
+                    prog_dirty_st |= srg_bind_vertex(&st, pending_vs, nvs);
+                    nvs = 0;
+                }
                 if (prog_dirty_st) {
                     for (uint32_t m = prog_dirty_st; m; m &= m - 1u) {
                         int s = __builtin_ctz(m);
-                        cached_pr[s] = nil;
                         cached_sh[s] = nil;
                         cached_texu_ubo[s] = 0;
                         cached_cb_mask[s] = 0;
                         cached_rg_tex_mask[s] = 0;
                         cached_has_unk_buf[s] = 0;
-                        cached_sh_opq_r[s] = 0;
-                        cached_sh_opq_w[s] = 0;
+                        active_st &= ~(1u << s);
+                        pool_st &= ~(1u << s);
+                        opaque_read_st &= ~(1u << s);
+                        opaque_write_st &= ~(1u << s);
                         cached_prog_opaque_st &= (uint8_t)~(1u << s);
                         if (s == 1) { cached_fs = nil; cached_fs_known = !st.bst[1]; }
                         const prog_t *bp = st.bst[s];
                         if (!bp) {
+                            cached_pr[s] = nil;
                             if (s == 0) cached_prog_opaque_st |= 1u;
                             continue;
                         }
-                        if (!bp->serial) { cached_prog_opaque_st |= (uint8_t)(1u << s); continue; }
-                        NvProg *pr = srg_peek_prog_ref(bp->serial);
+                        if (!bp->serial) { cached_pr[s] = nil; cached_prog_opaque_st |= (uint8_t)(1u << s); continue; }
+                        cached_pr[s] = (__bridge NvProg *)srg_walk_program(&refs, bp->serial, s);
+                        __unsafe_unretained NvProg *pr = cached_pr[s];
                         if (!pr) { cached_prog_opaque_st |= (uint8_t)(1u << s); continue; }
-                        cached_pr[s] = pr;
                         __unsafe_unretained NvShader *sh = pr->sh[s];
                         cached_sh[s] = sh;
                         if (s == 1) { cached_fs = sh; cached_fs_known = 1; }
@@ -1560,10 +1733,12 @@ static void srg_ingest_submission(const uint8_t *entry) {
                             cached_cb_mask[s] = sh->ab_gmem_cb_mask;
                             cached_rg_tex_mask[s] = sh->rg_tex_mask;
                             cached_has_unk_buf[s] = sh->has_unk_buf;
+                            active_st |= (uint8_t)(1u << s);
+                            if (sh->rf.pool || (sh->rf.bindless && !sh->rf.nb)) pool_st |= (uint8_t)(1u << s);
                             uint8_t kind = sh->lc_kind ? sh->lc_kind : lc_classify_sh(sh);
                             if (kind > 2 || sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !sh->rf.nb)) {
-                                cached_sh_opq_r[s] = 1;
-                                if (sh->rf.img_pool_rw || sh_has_gmem(sh)) cached_sh_opq_w[s] = 1;
+                                opaque_read_st |= (uint8_t)(1u << s);
+                                if (sh->rf.img_pool_rw || sh_has_gmem(sh)) opaque_write_st |= (uint8_t)(1u << s);
                             }
                             if (sh->has_unk_buf) dirty_ssbo[s] = 0xFFFFu;
                             if (sh->rg_tex_mask & (1u << 31)) dirty_tex_hi |= (uint8_t)(1u << s);
@@ -1571,23 +1746,18 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     }
                     prog_dirty_st = 0;
                 }
+                if (pool_st && draw_ord > 1) nd->flags |= NVN_RG_NF_LATE_POOL;
+                if (summarized) goto track_writes;
                 {
                     uint32_t draw_edge_lo = nd->edge_hi;
-                    if (__builtin_expect(cached_prog_opaque_st != 0, 0)) nd->flags |= NVN_RG_NF_OPAQUE_READ;
-                    if (__builtin_expect(bind_opaque_st != 0, 0)) {
-                        for (int s = 0; s < 5; s++) {
-                            if ((bind_opaque_st >> s & 1u) && cached_sh[s]) {
-                                nd->flags |= NVN_RG_NF_OPAQUE_READ;
-                                if (img_opaque_st >> s & 1u) nd->flags |= NVN_RG_NF_OPAQUE_WRITE | NVN_RG_NF_SHADER_WRITE;
-                            }
-                        }
-                    }
+                    if (cached_prog_opaque_st | opaque_read_st | (bind_opaque_st & active_st))
+                        nd->flags |= NVN_RG_NF_OPAQUE_READ;
+                    if (opaque_write_st | (img_opaque_st & active_st))
+                        nd->flags |= NVN_RG_NF_OPAQUE_WRITE | NVN_RG_NF_SHADER_WRITE;
                     int any_tex_emitted = 0;
-                    for (int s = 0; s < 5; s++) {
+                    for (unsigned stages = active_st; stages; stages &= stages - 1) {
+                        int s = __builtin_ctz(stages);
                         __unsafe_unretained NvShader *sh = cached_sh[s];
-                        if (!sh) continue;
-                        if (__builtin_expect(cached_sh_opq_r[s], 0)) nd->flags |= NVN_RG_NF_OPAQUE_READ;
-                        if (__builtin_expect(cached_sh_opq_w[s], 0)) nd->flags |= NVN_RG_NF_OPAQUE_WRITE | NVN_RG_NF_SHADER_WRITE;
                         uint16_t um = buf_alias_possible ? (uint16_t)((~emitted_ubo[s]) & cached_cb_mask[s]) : 0u;
                         uint16_t sm = cached_has_unk_buf[s] ? dirty_ssbo[s] : 0u;
                         uint32_t rtm = cached_rg_tex_mask[s];
@@ -1636,6 +1806,7 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     }
                 }
 
+            track_writes:
                 // Depth/stencil read & write tracking (unwritten_mask + last_depth_write_ord).
                 if (pass_ds_dirty || opened_here) {
                     cached_uses_ds = 0; cached_writes_d = 0; cached_writes_s = 0;
@@ -1655,8 +1826,8 @@ static void srg_ingest_submission(const uint8_t *entry) {
 
                 // Color write tracking (for unwritten_mask + discarded_mid clearing).
                 // Match unwritten_c_scan: mesh-task draws treat fs_known=0 while still honoring chmask==0 / rast_discard.
-                if (pass_cw_dirty || opened_here || is_mesh) {
-                    cached_cw = unwritten_c_draw_writes(schmask, srast, sms.cov2color_en, s_lop, &srt, cached_fs, is_mesh ? 0 : cached_fs_known);
+                if (pass_cw_dirty || opened_here) {
+                    cached_cw = unwritten_c_draw_writes(schmask, srast, sms.cov2color_en, s_lop, &srt, summarized ? nil : cached_fs, (summarized || is_mesh) ? 0 : cached_fs_known);
                     for (uint32_t m = cached_cw; m; m &= m - 1u) {
                         int i = __builtin_ctz(m);
                         nd->att[i].written = 1;
@@ -1725,7 +1896,7 @@ static void srg_ingest_submission(const uint8_t *entry) {
                 if (rid >= 0) {
                     uint32_t acc = NVN_RG_ACC_WRITE | (full ? NVN_RG_ACC_FULL_KILL : 0u)
                                  | (tr.is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u);
-                    srg_add_edge_dedup(tn, rid, acc);
+                    nvn_rg_add_edge(&g_srg, tn, rid, acc);
                 }
                 break;
             }
@@ -1735,8 +1906,9 @@ static void srg_ingest_submission(const uint8_t *entry) {
                 for (int s = 0; s < 5; s++) if (cached_texu_ubo[s]) dirty_tex_hi |= (uint8_t)(1u << s);
                 if (cur_pass != NVN_RG_NODE_NONE && can_ubd) {
                     copy_pass = cur_pass;
+                    if (g_srg.nodes[cur_pass].flags & NVN_RG_NF_WIDE_READ) break;
                     int32_t dr = srg_intern_buf(dst, n, global_aliases, 0);
-                    if (dr >= 0) srg_add_edge_dedup(cur_pass, dr, NVN_RG_ACC_WRITE);
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cur_pass, dr, NVN_RG_ACC_WRITE);
                     break;
                 }
                 SRG_FLUSH_CLEAR_ONLY(p, cur.ret_n, cmd_idx);
@@ -1747,7 +1919,7 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     g_srg.nodes[cn].cmd_idx = cmd_idx;
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t dr = srg_intern_buf(dst, n, global_aliases, 0);
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                 }
                 break;
             }
@@ -1762,8 +1934,8 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     copy_pass = cur_pass;
                     int32_t sr = srg_intern_buf(s_, n, global_aliases, 0);
                     int32_t dr = srg_intern_buf(d, n, global_aliases, 0);
-                    if (sr >= 0) srg_add_edge_dedup(cur_pass, sr, NVN_RG_ACC_READ);
-                    if (dr >= 0) srg_add_edge_dedup(cur_pass, dr, NVN_RG_ACC_WRITE);
+                    if (sr >= 0) nvn_rg_add_edge(&g_srg, cur_pass, sr, NVN_RG_ACC_READ);
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cur_pass, dr, NVN_RG_ACC_WRITE);
                     break;
                 }
                 SRG_FLUSH_CLEAR_ONLY(p, cur.ret_n, cmd_idx);
@@ -1775,8 +1947,8 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t sr = srg_intern_buf(s_, n, global_aliases, 0);
                     int32_t dr = srg_intern_buf(d, n, global_aliases, 0);
-                    if (sr >= 0) srg_add_edge_dedup(cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (sr >= 0) nvn_rg_add_edge(&g_srg, cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                 }
                 break;
             }
@@ -1792,7 +1964,7 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     g_srg.nodes[cn].cmd_idx = cmd_idx;
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t dr = srg_intern_buf(cb->addr, cb->size, global_aliases, 0);
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                 }
                 break;
             }
@@ -1807,9 +1979,9 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t sr = srg_intern_tex(c->src, &c->sv, c->has_sv, 0, global_aliases, NULL);
                     int32_t dr = srg_intern_tex(c->dst, &c->dv, c->has_dv, 0, global_aliases, NULL);
-                    if (sr >= 0) srg_add_edge_dedup(cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
+                    if (sr >= 0) nvn_rg_add_edge(&g_srg, cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
                     else g_srg.nodes[cn].flags |= NVN_RG_NF_OPAQUE_READ;
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                     else g_srg.nodes[cn].flags |= NVN_RG_NF_OPAQUE_WRITE;
                 }
                 break;
@@ -1825,8 +1997,8 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t sr = srg_intern_buf(c->src, 0, global_aliases, 0);
                     int32_t dr = srg_intern_tex(c->tex, &c->view, c->has_view, 0, global_aliases, NULL);
-                    if (sr >= 0) srg_add_edge_dedup(cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (sr >= 0) nvn_rg_add_edge(&g_srg, cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                     else g_srg.nodes[cn].flags |= NVN_RG_NF_OPAQUE_WRITE;
                 }
                 break;
@@ -1845,9 +2017,9 @@ static void srg_ingest_submission(const uint8_t *entry) {
                     if (crossed_rest) g_srg.nodes[cn].flags |= NVN_RG_NF_CROSSED_REST;
                     int32_t sr = srg_intern_tex(c->tex, &c->view, c->has_view, 0, global_aliases, NULL);
                     int32_t dr = srg_intern_buf(c->src, 0, global_aliases, 0);
-                    if (sr >= 0) srg_add_edge_dedup(cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
+                    if (sr >= 0) nvn_rg_add_edge(&g_srg, cn, sr, NVN_RG_ACC_READ | (g_srg.res[sr].is_aliased ? NVN_RG_ACC_ALIAS_READ : 0u));
                     else g_srg.nodes[cn].flags |= NVN_RG_NF_OPAQUE_READ;
-                    if (dr >= 0) srg_add_edge_dedup(cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
+                    if (dr >= 0) nvn_rg_add_edge(&g_srg, cn, dr, NVN_RG_ACC_WRITE | (g_srg.res[dr].is_aliased ? NVN_RG_ACC_ALIAS_WRITE : 0u));
                 }
                 break;
             }
@@ -1886,13 +2058,20 @@ static void srg_ingest_submission(const uint8_t *entry) {
 #undef SRG_FLUSH_CLEAR_ONLY
 #undef SRG_CLOSE_PASS
 
+    uint64_t walked = commit_now();
     nvn_rg_analyze(&g_srg);
     if (g_srg.valid) {
+        uint64_t done = commit_now();
+        g_srg_stats.queued += (unsigned)(nc - 1);
+        g_srg_stats.ops_walked += 65536 - budget;
+        g_srg_stats.edges_built += g_srg.n_edges;
+        g_srg_stats.resources_built += g_srg.n_res;
+        g_srg_stats.solve_ns += done - walked;
         g_srg_alias_dirty = g_srg.final_alias_dirty;
         g_srg_stats.submissions++;
         g_srg_stats.nodes_built += g_srg.n_nodes;
         g_srg_stats.passes_built += g_srg.analyzed_passes;
-        g_srg_stats.build_ns += commit_now() - t0;
+        g_srg_stats.build_ns += done - t0;
     }
 }
 
@@ -1932,6 +2111,17 @@ static int srg_node_matches_current_rt(const nvn_rg_node_t *nd) {
         if (r->serial != R.rt.depth->serial || r->lv != lv || r->sl != sl) return 0;
     }
     return 1;
+}
+
+// This is an early positive hint only. The normal per-draw clear checks
+// remain in force for skipped draws, split encoders and stale plans.
+static int srg_late_pool(const uint8_t *op_ptr) {
+    if (!g_srg.valid || !op_ptr || !srg_on()) return 0;
+    int32_t i = nvn_rg_find_node(&g_srg, op_ptr);
+    if (i < 0 || (uint32_t)i >= g_srg.n_nodes) return 0;
+    const nvn_rg_node_t *nd = &g_srg.nodes[i];
+    return nd->first_draw_op == op_ptr && (nd->flags & NVN_RG_NF_LATE_POOL)
+        && srg_node_matches_current_rt(nd);
 }
 
 static void srg_enter_pass(const uint8_t *op_ptr, int clear_only, int pre_depth) {
@@ -1990,6 +2180,7 @@ static int srg_query_memoryless(uint32_t cmask, const sd_att mcand[10], uint32_t
     if (!g_srg.valid || g_srg_cur_pass_node < 0 || g_srg_cur_pass_mid || !srg_on()) return 0;
     const nvn_rg_node_t *nd = &g_srg.nodes[g_srg_cur_pass_node];
     if (nd->kind != NVN_RG_NODE_PASS) return 0;
+    if (nd->flags & NVN_RG_NF_WIDE_READ) { *out_dead = 0; return 1; }
     // The encoder has now resolved its actual Metal attachments. If the
     // graph lacked a backing at ingestion, use the bounded guest-storage
     // scan on these validated candidates. Never substitute a proof across
@@ -2362,6 +2553,10 @@ static int srg_rp_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di
 }
 
 // ---------- Exact MTL4VisibilityOptionResourceAlias Narrowing ----------
+
+static int srg_defer_attachment_notes(void) {
+    return g_nsd && g_srg.valid && g_srg_cur_pass_node >= 0 && srg_alias_on();
+}
 
 // Returns 1 when the Render Graph AND live alias state jointly prove every draw/attachment/edge
 // in the current render pass is disjoint from all unflushed aliased writes.

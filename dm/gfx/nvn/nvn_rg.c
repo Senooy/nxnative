@@ -16,6 +16,13 @@ enum {
     RG_ALIAS_DIRTY_CAP   = 64,
 };
 
+// All three indices contain the nearest following node plus one (zero
+// means no use). A collision in a serial/heap bucket can only add a use:
+// a kill is always checked against the actual resource and subresource.
+struct rg_live {
+    uint32_t group, next_span, next_serial, next_heap;
+};
+
 static inline uint64_t rg_mix64(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -26,16 +33,11 @@ static inline uint64_t rg_mix64(uint64_t x) {
 }
 
 static uint64_t rg_res_hash(const nvn_rg_res_t *r) {
-    uint64_t h = (uint64_t)r->kind | ((uint64_t)r->depth_plane << 8) | ((uint64_t)r->target << 16) | ((uint64_t)r->samples << 24);
-    h = rg_mix64(h ^ r->pool_id);
-    h = rg_mix64(h ^ (uint64_t)r->pool_off);
-    h = rg_mix64(h ^ r->serial);
-    h = rg_mix64(h ^ r->mem_lo);
-    h = rg_mix64(h ^ r->mem_hi);
-    h = rg_mix64(h ^ r->alias_group);
-    h = rg_mix64(h ^ (((uint64_t)r->lv << 32) | (uint64_t)r->sl));
-    h = rg_mix64(h ^ (((uint64_t)r->format << 32) | (uint64_t)r->nl));
-    h = rg_mix64(h ^ (((uint64_t)r->width << 32) | (uint64_t)r->height));
+    // The full descriptor is compared on a hit. Hash the discriminating
+    // fields together, avoiding a long dependency chain on every lookup.
+    uint64_t h = rg_mix64(r->serial ^ r->mem_lo ^ ((uint64_t)r->lv << 48)
+                          ^ ((uint64_t)r->sl << 32) ^ ((uint64_t)r->depth_plane << 60));
+    h ^= rg_mix64(r->mem_hi ^ r->pool_id ^ ((uint64_t)r->format << 32) ^ (uint64_t)r->pool_off);
     return h ? h : 1ULL;
 }
 
@@ -61,6 +63,7 @@ static int rg_res_eq(const nvn_rg_res_t *a, const nvn_rg_res_t *b) {
         && a->serial == b->serial
         && a->mem_lo == b->mem_lo
         && a->mem_hi == b->mem_hi
+        && a->metal_root == b->metal_root
         && a->alias_group == b->alias_group;
 }
 
@@ -110,6 +113,8 @@ void nvn_rg_destroy(nvn_rg_t *rg) {
     free(rg->res);
     free(rg->nodes);
     free(rg->edges);
+    free(rg->last_edge);
+    free(rg->live);
     free(rg->op_map);
     free(rg->res_map);
     memset(rg, 0, sizeof(*rg));
@@ -157,10 +162,20 @@ int32_t nvn_rg_intern_res(nvn_rg_t *rg, const nvn_rg_res_t *desc) {
         void *tmp = realloc(rg->res, (size_t)nc * sizeof(*rg->res));
         if (!tmp) { rg->overflowed = 1; return NVN_RG_RES_NONE; }
         rg->res = (nvn_rg_res_t *)tmp;
+        tmp = realloc(rg->last_edge, (size_t)nc * sizeof(*rg->last_edge));
+        if (!tmp) { rg->overflowed = 1; return NVN_RG_RES_NONE; }
+        rg->last_edge = tmp;
+        // The sort arrays live after the per-resource liveness records.
+        tmp = realloc(rg->live, (size_t)nc * (sizeof(*rg->live) + 2 * sizeof(uint32_t)));
+        if (!tmp) { rg->overflowed = 1; return NVN_RG_RES_NONE; }
+        rg->live = tmp;
+        rg->order = (uint32_t *)(rg->live + nc);
+        rg->tmp = rg->order + nc;
         rg->cap_res = nc;
     }
     int32_t id = (int32_t)rg->n_res++;
     rg->res[id] = *desc;
+    rg->last_edge[id] = UINT32_MAX;
     rg->res_map[idx].hash = h;
     rg->res_map[idx].res_id = id;
     rg->res_map[idx].epoch = rg->epoch;
@@ -201,14 +216,14 @@ int nvn_rg_add_edge(nvn_rg_t *rg, int32_t node_idx, int32_t res_id, uint32_t acc
     if (!rg || rg->overflowed || node_idx < 0 || (uint32_t)node_idx >= rg->n_nodes || res_id < 0 || (uint32_t)res_id >= rg->n_res)
         return 0;
     nvn_rg_node_t *nd = &rg->nodes[node_idx];
-    // Edges are appended sequentially while building the latest node; deduplicate identical resource edges on that node.
-    if (nd->edge_hi == rg->n_edges) {
-        for (uint32_t i = nd->edge_lo; i < nd->edge_hi; i++) {
-            if (rg->edges[i].res_id == res_id) {
-                rg->edges[i].access |= access;
-                return 1;
-            }
-        }
+    if ((uint32_t)node_idx + 1 != rg->n_nodes || nd->edge_hi != rg->n_edges) {
+        rg->overflowed = 1;  // appending to an older range would splice two nodes
+        return 0;
+    }
+    uint32_t prev = rg->last_edge[res_id];
+    if (prev >= nd->edge_lo && prev < nd->edge_hi) {
+        rg->edges[prev].access |= access;
+        return 1;
     }
     if (rg->n_edges >= RG_MAX_EDGES) { rg->overflowed = 1; return 0; }
     if (rg->n_edges == rg->cap_edges) {
@@ -219,11 +234,7 @@ int nvn_rg_add_edge(nvn_rg_t *rg, int32_t node_idx, int32_t res_id, uint32_t acc
         rg->edges = (nvn_rg_edge_t *)tmp;
         rg->cap_edges = nc;
     }
-    if (nd->edge_hi != rg->n_edges) {
-        // Node was not the tail node; conservative overflow guard so edge ranges remain contiguous.
-        rg->overflowed = 1;
-        return 0;
-    }
+    rg->last_edge[res_id] = rg->n_edges;
     rg->edges[rg->n_edges].res_id = res_id;
     rg->edges[rg->n_edges].access = access;
     rg->n_edges++;
@@ -305,11 +316,12 @@ int nvn_rg_res_sub_covers(const nvn_rg_res_t *target, const nvn_rg_res_t *killer
         same_backing = (target->serial == killer->serial);
     }
     if (!same_backing) return 0;
-    uint64_t tsz = target->mem_hi > target->mem_lo ? target->mem_hi - target->mem_lo : 0;
-    uint64_t ksz = killer->mem_hi > killer->mem_lo ? killer->mem_hi - killer->mem_lo : 0;
-    int fmt_ok = (target->format == killer->format)
-        || (target->depth_plane == 0 && tsz && tsz == ksz);
-    if (!fmt_ok || target->target != killer->target
+    // A recycled pool address alone cannot establish identity after a
+    // remap. A conservative serial/heap bucket collision must never turn
+    // two different byte ranges into a full overwrite.
+    if (target->mem_lo && killer->mem_lo && target->mem_lo != killer->mem_lo) return 0;
+    // GOB alignment can give different texel widths the same allocation size.
+    if (target->format != killer->format || target->target != killer->target
         || target->width != killer->width || target->height != killer->height
         || target->depth != killer->depth || target->levels != killer->levels
         || target->samples != killer->samples)
@@ -317,7 +329,7 @@ int nvn_rg_res_sub_covers(const nvn_rg_res_t *target, const nvn_rg_res_t *killer
     if (target->lv != killer->lv) return 0;
     uint32_t knl = killer->nl ? killer->nl : 1u;
     uint32_t tnl = target->nl ? target->nl : 1u;
-    return target->sl >= killer->sl && target->sl + tnl <= killer->sl + knl;
+    return target->sl >= killer->sl && (uint64_t)target->sl + tnl <= (uint64_t)killer->sl + knl;
 }
 
 static int rg_att_same_res(const nvn_rg_t *rg, int32_t ra, int32_t rb) {
@@ -339,160 +351,224 @@ int nvn_rg_pass_rt_same(const nvn_rg_t *rg, const nvn_rg_node_t *a, const nvn_rg
     return 1;
 }
 
-// ---------- Pass 1: Global Unbounded TBDR Liveness & Memoryless Solver ----------
-// Walks graph nodes (O(nodes + edges), no 1024-op cap!) across the entire submission and
-// cross-submission lookahead (g_rest). Recognizes four provable kill sources:
-//   1. Mid-pass OP_DISCARD_* with no subsequent write inside the pass
-//   2. Later pass opening with NVN_RG_LOAD_CLEAR / NVN_RG_LOAD_DISCARD
-//   3. Later full-level/slice OP_CLEAR_TEX
-//   4. Later pass opening with NVN_RG_LOAD_OVERWRITE (statically proven fullscreen first draw)
+// A clear-only node names just the cleared slots, even when the open
+// encoder has more colors or depth. Only store planning allows this subset.
+static int rg_pass_rt_subset(const nvn_rg_t *rg, const nvn_rg_node_t *open, const nvn_rg_node_t *tail) {
+    if (tail->kind != NVN_RG_NODE_PASS) return 0;
+    int shared = 0;
+    for (int i = 0; i < NVN_RG_MAX_ATT; i++) {
+        int32_t id = tail->att[i].res_id;
+        if (id < 0) continue;
+        if (!rg_att_same_res(rg, open->att[i].res_id, id)) return 0;
+        shared = 1;
+    }
+    return shared;
+}
+
+// ---------- Pass 1: reverse tile liveness ----------
+// A read through a different serial (or an aliased buffer) can overlap the
+// middle of a render target. Group intersecting guest spans, without adding
+// a pairwise overlap scan. A chain of overlaps can only keep extra stores.
+// The common tiny case uses a bounded insertion sort. Large graphs take at
+// most eight byte-radix passes, independent of span size and graph depth.
+static void rg_storage_groups(nvn_rg_t *rg) {
+    uint32_t *ids = rg->order, *tmp = rg->tmp, n = 0;
+    uint64_t diff = 0;
+    for (uint32_t i = 0; i < rg->n_res; ++i) {
+        const nvn_rg_res_t *r = &rg->res[i];
+        rg->live[i].group = i;
+        rg->live[i].next_span = 0;
+        if (r->serial) rg->live[r->serial & (rg->cap_res - 1)].next_serial = 0;
+        if (r->alias_group && r->alias_group != UINT64_MAX)
+            rg->live[rg_mix64(r->alias_group) & (rg->cap_res - 1)].next_heap = 0;
+        if (r->kind == NVN_RG_RES_BUF && !r->is_sparse && !r->is_aliased) continue;
+        if (!r->mem_lo || r->mem_hi <= r->mem_lo || r->is_sparse) continue;
+        ids[n++] = i;
+        diff |= r->mem_lo ^ rg->res[ids[0]].mem_lo;
+    }
+    if (n <= 24) {
+        for (uint32_t i = 1; i < n; ++i) {
+            uint32_t id = ids[i], j = i;
+            while (j && rg->res[ids[j-1]].mem_lo > rg->res[id].mem_lo) {
+                ids[j] = ids[j-1];
+                --j;
+            }
+            ids[j] = id;
+        }
+    } else {
+        for (unsigned shift = 0; diff; shift += 8, diff >>= 8) {
+            if (!(diff & 255)) continue;
+            uint32_t count[256] = {0};
+            for (uint32_t i = 0; i < n; ++i) ++count[(rg->res[ids[i]].mem_lo >> shift) & 255];
+            uint32_t sum = 0;
+            for (unsigned i = 0; i < 256; ++i) {
+                uint32_t cnt = count[i];
+                count[i] = sum;
+                sum += cnt;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t id = ids[i];
+                tmp[count[(rg->res[id].mem_lo >> shift) & 255]++] = id;
+            }
+            uint32_t *swap = ids; ids = tmp; tmp = swap;
+        }
+    }
+    uint64_t hi = 0;
+    uint32_t group = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t id = ids[i];
+        if (rg->res[id].mem_lo >= hi) group = id;
+        if (rg->res[id].mem_hi > hi) hi = rg->res[id].mem_hi;
+        rg->live[id].group = group;
+    }
+}
+
+static inline uint32_t rg_earlier(uint32_t a, uint32_t b) {
+    return !a || (b && b < a) ? b : a;
+}
+
+// The same texture can have several descriptors, and unrelated guest VAs
+// can share one placement heap. Keep both identities in addition to the VA.
+static inline uint32_t rg_next_use(nvn_rg_t *rg, int32_t id, uint32_t at) {
+    const nvn_rg_res_t *r = &rg->res[id];
+    uint32_t *span = &rg->live[rg->live[id].group].next_span;
+    uint32_t next = *span;
+    if (at) *span = at;
+    if (r->serial) {
+        uint32_t *ser = &rg->live[r->serial & (rg->cap_res - 1)].next_serial;
+        next = rg_earlier(next, *ser);
+        if (at) *ser = at;
+    }
+    if (r->alias_group && r->alias_group != UINT64_MAX) {
+        uint32_t *heap = &rg->live[rg_mix64(r->alias_group) & (rg->cap_res - 1)].next_heap;
+        next = rg_earlier(next, *heap);
+        if (at) *heap = at;
+    }
+    return next;
+}
+
+static int rg_unknown_span(const nvn_rg_res_t *r) {
+    if (r->is_sparse) return 1;
+    if (r->mem_lo && r->mem_hi > r->mem_lo) return 0;
+    return !(r->kind == NVN_RG_RES_TEX && !r->pool_id && !r->mem_lo && r->serial);
+}
+
+// Examine only the next touching node. Opening actions precede opaque
+// shader reads. Depth and stencil have independent load actions, even when
+// the two aspects share one allocation. A hard stop precedes all actions.
+static uint8_t rg_opening_kill(const nvn_rg_t *rg, const nvn_rg_node_t *q, const nvn_rg_res_t *r) {
+    if (q->flags & (NVN_RG_NF_SYNC_HARD_STOP | NVN_RG_NF_COND_UNKNOWN)) return 0;
+    if (q->kind == NVN_RG_NODE_CLEAR_TEX && q->edge_hi == q->edge_lo + 1) {
+        const nvn_rg_edge_t *e = &rg->edges[q->edge_lo];
+        const nvn_rg_res_t *k = &rg->res[e->res_id];
+        if ((e->access & NVN_RG_ACC_FULL_KILL) && !k->is_opaque && !k->is_sparse
+            && nvn_rg_res_sub_covers(r, k)) return NVN_RG_LOAD_CLEAR;
+    }
+    if (q->kind != NVN_RG_NODE_PASS) return 0;
+    for (unsigned s = 0; s < NVN_RG_MAX_ATT; ++s) {
+        const nvn_rg_att_t *a = &q->att[s];
+        if (a->res_id < 0) continue;
+        const nvn_rg_res_t *k = &rg->res[a->res_id];
+        if (a->load_kind != NVN_RG_LOAD_LOAD && !k->is_opaque && !k->is_sparse
+            && nvn_rg_res_sub_covers(r, k)) return a->load_kind;
+        if (nvn_rg_res_storage_overlap(r, k)) {
+            if (r->depth_plane && k->depth_plane && r->depth_plane != k->depth_plane
+                && r->serial && r->serial == k->serial) continue;
+            return 0;
+        }
+    }
+    return 0;
+}
+
 void nvn_rg_solve_tbdr(nvn_rg_t *rg) {
     if (!rg || rg->overflowed) return;
     rg->analyzed_passes = 0;
-    for (uint32_t pi = 0; pi < rg->n_nodes; pi++) {
+    uint32_t stop = 0;
+    if (rg->n_nodes > 1) rg_storage_groups(rg);
+    for (uint32_t pi = rg->n_nodes; pi-- > 0;) {
         nvn_rg_node_t *p = &rg->nodes[pi];
-        if (p->kind != NVN_RG_NODE_PASS) continue;
-        rg->analyzed_passes++;
-
-        // 1) Unwritten color slots and unused depth/stencil across the entire pass (unbounded).
-        uint32_t unw = 0;
-        for (int s = 0; s < 8; s++) {
-            if (p->att[s].res_id != NVN_RG_RES_NONE && p->att[s].load_kind == NVN_RG_LOAD_LOAD && !p->att[s].written) {
-                unw |= 1u << s;
+        if (p->kind == NVN_RG_NODE_PASS) {
+            rg->analyzed_passes++;
+            // 1) Unwritten color slots and unused depth/stencil across the entire pass (unbounded).
+            uint32_t unw = 0;
+            for (int s = 0; s < 8; s++) {
+                if (p->att[s].res_id != NVN_RG_RES_NONE && p->att[s].load_kind == NVN_RG_LOAD_LOAD && !p->att[s].written) {
+                    unw |= 1u << s;
+                }
             }
-        }
-        int has_d = p->att[8].res_id != NVN_RG_RES_NONE;
-        int has_s = p->att[9].res_id != NVN_RG_RES_NONE;
-        if ((has_d || has_s)
-            && (!has_d || (p->att[8].load_kind == NVN_RG_LOAD_LOAD && !p->att[8].used && !p->att[8].written))
-            && (!has_s || (p->att[9].load_kind == NVN_RG_LOAD_LOAD && !p->att[9].used && !p->att[9].written))) {
-            unw |= 1u << 8;
-        }
-        // A copy whose deferral depends on live GPU state can end the physical
-        // encoder. Its continuation may consume any tile, including depth.
-        p->unwritten_mask = (p->flags & NVN_RG_NF_MAY_SPLIT) ? 0 : unw;
+            int has_d = p->att[8].res_id != NVN_RG_RES_NONE;
+            int has_s = p->att[9].res_id != NVN_RG_RES_NONE;
+            if ((has_d || has_s)
+                && (!has_d || (p->att[8].load_kind == NVN_RG_LOAD_LOAD && !p->att[8].used && !p->att[8].written))
+                && (!has_s || (p->att[9].load_kind == NVN_RG_LOAD_LOAD && !p->att[9].used && !p->att[9].written))) {
+                unw |= 1u << 8;
+            }
+            // A copy whose deferral depends on live GPU state can end the physical
+            // encoder. Its continuation may consume any tile, including depth.
+            p->unwritten_mask = (p->flags & NVN_RG_NF_MAY_SPLIT) ? 0 : unw;
 
-        // 2) Candidate attachments eligible for global dead-store / memoryless proofs.
-        uint32_t pend = 0;
-        uint32_t mless_cand = 0;
-        uint32_t dead = 0;
-        uint32_t dead_fs = 0;
-        for (int s = 0; s < NVN_RG_MAX_ATT; s++) {
-            const nvn_rg_att_t *a = &p->att[s];
-            if (a->res_id == NVN_RG_RES_NONE || !a->ov_ok) continue;
-            const nvn_rg_res_t *r = &rg->res[a->res_id];
-            // Mid-pass explicit discard already proves dead store (and memoryless if not loaded).
-            if (a->discarded_mid) {
-                dead |= 1u << s;
+            uint32_t dead = 0, dead_fs = 0, mless_cand = 0;
+            for (unsigned s = 0; s < NVN_RG_MAX_ATT; ++s) {
+                const nvn_rg_att_t *a = &p->att[s];
+                if (a->res_id < 0 || !a->ov_ok) continue;
+                const nvn_rg_res_t *r = &rg->res[a->res_id];
+                if (a->discarded_mid) {
+                    dead |= 1u << s;
+                } else if (pi + 1 < rg->n_nodes && !r->is_opaque && !rg_unknown_span(r)) {
+                    uint32_t next = rg_next_use(rg, a->res_id, 0);
+                    if (stop && (!next || stop < next)) {
+                        if (rg->nodes[stop-1].flags & NVN_RG_NF_LAZY_TEX) p->flags |= NVN_RG_NF_LAZY_TEX;
+                    } else if (next) {
+                        uint8_t kill = rg_opening_kill(rg, &rg->nodes[next-1], r);
+                        if (kill) dead |= 1u << s;
+                        if (kill == NVN_RG_LOAD_OVERWRITE) dead_fs |= 1u << s;
+                    }
+                }
                 if (a->load_kind != NVN_RG_LOAD_LOAD && r->is_gpu_only) mless_cand |= 1u << s;
-                continue;
-            }
-            pend |= 1u << s;
-            if (a->load_kind != NVN_RG_LOAD_LOAD && r->is_gpu_only) mless_cand |= 1u << s;
-        }
-
-        // 3) Forward liveness walk across ALL downstream nodes in the submission graph.
-        for (uint32_t ni = pi + 1u; ni < rg->n_nodes && pend; ni++) {
-            const nvn_rg_node_t *q = &rg->nodes[ni];
-            if (q->flags & NVN_RG_NF_SYNC_HARD_STOP) {
-                // Hard stop (event/fence/readback/DLSS/RT/AS/TF): any undecided attachment must be stored.
-                pend = 0;
-                break;
             }
 
-            // On a render pass q, opening load actions (CLEAR/DISCARD/OVERWRITE) execute strictly
-            // BEFORE any vertex/fragment shader in pass q (including bindless/opaque pool readers).
-            // Evaluate opening kills first, then stop remaining undecided attachments on OPAQUE_READ.
-            int cond_uncond = !(q->flags & NVN_RG_NF_COND_UNKNOWN);
-            if (q->kind == NVN_RG_NODE_PASS) {
-                for (int ks = 0; ks < NVN_RG_MAX_ATT && pend; ks++) {
-                    int32_t krid = q->att[ks].res_id;
-                    if (krid == NVN_RG_RES_NONE) continue;
-                    const nvn_rg_res_t *kr = &rg->res[krid];
-                    int is_full_kill = cond_uncond && !kr->is_opaque && (
-                        q->att[ks].load_kind == NVN_RG_LOAD_CLEAR
-                        || q->att[ks].load_kind == NVN_RG_LOAD_DISCARD
-                        || q->att[ks].load_kind == NVN_RG_LOAD_OVERWRITE);
-                    int is_fs_ov = (q->att[ks].load_kind == NVN_RG_LOAD_OVERWRITE);
-                    for (uint32_t m = pend; m; m &= m - 1u) {
-                        int s = __builtin_ctz(m);
-                        const nvn_rg_res_t *tr = &rg->res[p->att[s].res_id];
-                        if (is_full_kill && nvn_rg_res_sub_covers(tr, kr)) {
-                            dead |= 1u << s;
-                            if (is_fs_ov) dead_fs |= 1u << s;
-                            pend &= ~(1u << s);
-                        } else if (nvn_rg_res_storage_overlap(tr, kr)) {
-                            // Attached with load, partial clear, or overlapping other format/slice -> live.
-                            pend &= ~(1u << s);
-                        }
-                    }
-                }
-            } else if (q->kind == NVN_RG_NODE_CLEAR_TEX) {
-                for (uint32_t ei = q->edge_lo; ei < q->edge_hi && pend; ei++) {
-                    const nvn_rg_edge_t *e = &rg->edges[ei];
-                    const nvn_rg_res_t *kr = &rg->res[e->res_id];
-                    int is_full = cond_uncond && ((e->access & NVN_RG_ACC_FULL_KILL) != 0);
-                    for (uint32_t m = pend; m; m &= m - 1u) {
-                        int s = __builtin_ctz(m);
-                        const nvn_rg_res_t *tr = &rg->res[p->att[s].res_id];
-                        if (is_full && nvn_rg_res_sub_covers(tr, kr)) {
-                            dead |= 1u << s;
-                            pend &= ~(1u << s);
-                        } else if (nvn_rg_res_storage_overlap(tr, kr)) {
-                            pend &= ~(1u << s);
-                        }
-                    }
-                }
-                if (q->flags & NVN_RG_NF_OPAQUE_READ) break;
-                continue;
-            }
-            if (!pend) break;
-            if (q->flags & NVN_RG_NF_OPAQUE_READ) {
-                // Unknown bindless pool / GMEM / dynamic shader could read any remaining undecided attachment.
-                p->flags |= q->flags & NVN_RG_NF_LAZY_TEX;
-                pend = 0;
-                break;
-            }
-
-            // Now check all resource edges on node q (textures, images, SSBOs, copies).
-            for (uint32_t ei = q->edge_lo; ei < q->edge_hi && pend; ei++) {
-                const nvn_rg_edge_t *e = &rg->edges[ei];
-                // Skip RT attachment edges already handled above for pass q unless it is a read/load.
-                if (q->kind == NVN_RG_NODE_PASS && !(e->access & (NVN_RG_ACC_READ | NVN_RG_ACC_RT_LOAD | NVN_RG_ACC_WRITE)))
-                    continue;
-                const nvn_rg_res_t *er = &rg->res[e->res_id];
-                // Private ov_ok=1 GPU textures cannot alias plain non-sparse, non-aliased UBO/SSBO buffers.
-                if (er->kind == NVN_RG_RES_BUF && !er->is_sparse && !er->is_aliased) continue;
-                for (uint32_t m = pend; m; m &= m - 1u) {
-                    int s = __builtin_ctz(m);
-                    const nvn_rg_res_t *tr = &rg->res[p->att[s].res_id];
-                    if (nvn_rg_res_storage_overlap(tr, er)) {
-                        // Any read or partial write/copy on overlapping storage makes p's store live.
-                        pend &= ~(1u << s);
-                    }
+            // Combined depth-stencil memoryless safety: if slots 8 and 9 share the same backing serial/pool,
+            // both planes must be proved dead to promote to memoryless.
+            uint32_t mless = dead & mless_cand;
+            if (has_d && has_s && (mless & (3u << 8)) != 0) {
+                const nvn_rg_res_t *dr = &rg->res[p->att[8].res_id];
+                const nvn_rg_res_t *sr = &rg->res[p->att[9].res_id];
+                if (dr->serial == sr->serial && dr->pool_id == sr->pool_id && dr->pool_off == sr->pool_off
+                    && ((mless >> 8) & 3u) != 3u) {
+                    mless &= ~(3u << 8);
                 }
             }
+            p->dead_store_mask = dead;
+            p->dead_store_fs_mask = dead_fs;
+            p->memoryless_mask = (p->flags & NVN_RG_NF_MAY_SPLIT) ? 0 : mless;
         }
 
-        // Combined depth-stencil memoryless safety: if slots 8 and 9 share the same backing serial/pool,
-        // both planes must be proved dead to promote to memoryless.
-        uint32_t mless = dead & mless_cand;
-        if (has_d && has_s && (mless & (3u << 8)) != 0) {
-            const nvn_rg_res_t *dr = &rg->res[p->att[8].res_id];
-            const nvn_rg_res_t *sr = &rg->res[p->att[9].res_id];
-            if (dr->serial == sr->serial && dr->pool_id == sr->pool_id && dr->pool_off == sr->pool_off
-                && ((mless >> 8) & 3u) != 3u) {
-                mless &= ~(3u << 8);
+        // Publish this node only after all of its outputs have been solved.
+        if (!pi) break;
+        if (p->flags & (NVN_RG_NF_SYNC_HARD_STOP | NVN_RG_NF_OPAQUE_READ)) stop = pi + 1;
+        if (p->flags & NVN_RG_NF_SYNC_HARD_STOP) continue;
+        if (p->kind == NVN_RG_NODE_PASS) {
+            for (int s = 0; s < NVN_RG_MAX_ATT; ++s) {
+                int32_t id = p->att[s].res_id;
+                if (id < 0) continue;
+                if (rg_unknown_span(&rg->res[id])) stop = pi + 1;
+                rg_next_use(rg, id, pi + 1);
             }
         }
-        p->dead_store_mask = dead;
-        p->dead_store_fs_mask = dead_fs;
-        p->memoryless_mask = (p->flags & NVN_RG_NF_MAY_SPLIT) ? 0 : mless;
+        if (p->flags & NVN_RG_NF_OPAQUE_READ) continue;
+        for (uint32_t i = p->edge_lo; i < p->edge_hi; ++i) {
+            int32_t id = rg->edges[i].res_id;
+            const nvn_rg_res_t *r = &rg->res[id];
+            if (r->kind == NVN_RG_RES_BUF && !r->is_aliased && !r->is_sparse) continue;
+            if (rg_unknown_span(r)) stop = pi + 1;
+            rg_next_use(rg, id, pi + 1);
+        }
     }
 }
 
 // Check if two nodes a and b have any RAW/WAR/WAW hazard over their resources (including RT attachments).
 static int rg_nodes_conflict(const nvn_rg_t *rg, const nvn_rg_node_t *a, const nvn_rg_node_t *b) {
+    if ((a->flags | b->flags) & NVN_RG_NF_WIDE_READ) return 1;
     if ((a->flags & NVN_RG_NF_OPAQUE_WRITE) || (b->flags & NVN_RG_NF_OPAQUE_WRITE)) return 1;
     if ((a->flags & NVN_RG_NF_OPAQUE_READ) && (b->flags & (NVN_RG_NF_SHADER_WRITE | NVN_RG_NF_OPAQUE_WRITE))) return 1;
     if ((b->flags & NVN_RG_NF_OPAQUE_READ) && (a->flags & (NVN_RG_NF_SHADER_WRITE | NVN_RG_NF_OPAQUE_WRITE))) return 1;
@@ -663,10 +739,15 @@ void nvn_rg_plan_hoist(nvn_rg_t *rg) {
         nvn_rg_node_t *p = &rg->nodes[i];
         if (p->kind != NVN_RG_NODE_PASS) continue;
         int32_t next = p->hoist_p2_node;
-        if (next < 0 && i + 1 < rg->n_nodes && nvn_rg_pass_rt_same(rg, p, &rg->nodes[i + 1])
-            && rg->nodes[i + 1].cmd_idx != p->cmd_idx) {
-            // Consecutive command lists may be encoded without ending the pass.
-            next = (int32_t)i + 1;
+        if (next < 0) {
+            // A list boundary or an ordering barrier can leave the encoder
+            // open. Even a full color clear can then be an in-pass draw.
+            uint32_t j = i + 1;
+            while (j < rg->n_nodes && rg->nodes[j].kind == NVN_RG_NODE_SYNC
+                   && (rg->nodes[j].flags & NVN_RG_NF_SYNC_BARRIER)
+                   && !(rg->nodes[j].flags & NVN_RG_NF_SYNC_HARD_STOP)) ++j;
+            if (j < rg->n_nodes && (j != i + 1 || rg->nodes[j].cmd_idx != p->cmd_idx)
+                && rg_pass_rt_subset(rg, p, &rg->nodes[j])) next = (int32_t)j;
         }
         if (next < 0) continue;
         const nvn_rg_node_t *tail = &rg->nodes[next];
@@ -730,6 +811,17 @@ void nvn_rg_solve_preattach(nvn_rg_t *rg) {
     }
 }
 
+// Two views of one Metal texture use normal Device visibility. This
+// says nothing about a *different* tenant of the same heap, so seeing the
+// writer again never retires it. Sparse and untyped aliases stay opaque.
+static int rg_alias_conflict(const nvn_rg_res_t *a, const nvn_rg_res_t *b) {
+    if (a->alias_group == UINT64_MAX || b->alias_group == UINT64_MAX
+        || a->is_sparse || b->is_sparse || a->is_opaque || b->is_opaque) return 1;
+    if (a->alias_group && a->alias_group == b->alias_group)
+        return !a->metal_root || a->metal_root != b->metal_root;
+    return nvn_rg_res_storage_overlap(a, b);
+}
+
 // ---------- Pass 4: Exact MTL4VisibilityOptionResourceAlias Dataflow Solver ----------
 // Tracks which storage-aliased resources were written since the last ResourceAlias flush.
 // Any node whose read set (attachments + shader/copy edges) is provably disjoint from all
@@ -766,9 +858,7 @@ void nvn_rg_solve_alias_vis(nvn_rg_t *rg) {
                         if (dirty_all) { need_flush = 1; break; }
                         for (uint32_t d = 0; d < n_dirty; d++) {
                             const nvn_rg_res_t *dr = &rg->res[dirty_res[d]];
-                            if (r->alias_group == UINT64_MAX || dr->alias_group == UINT64_MAX
-                                || nvn_rg_res_storage_overlap(r, dr)
-                                || (r->alias_group && r->alias_group == dr->alias_group)) { need_flush = 1; break; }
+                            if (rg_alias_conflict(r, dr)) { need_flush = 1; break; }
                         }
                     }
                 }
@@ -781,9 +871,7 @@ void nvn_rg_solve_alias_vis(nvn_rg_t *rg) {
                     if (dirty_all) { need_flush = 1; break; }
                     for (uint32_t d = 0; d < n_dirty; d++) {
                         const nvn_rg_res_t *dr = &rg->res[dirty_res[d]];
-                        if (r->alias_group == UINT64_MAX || dr->alias_group == UINT64_MAX
-                            || nvn_rg_res_storage_overlap(r, dr)
-                            || (r->alias_group && r->alias_group == dr->alias_group)) { need_flush = 1; break; }
+                        if (rg_alias_conflict(r, dr)) { need_flush = 1; break; }
                     }
                 }
             }

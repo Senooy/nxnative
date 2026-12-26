@@ -162,6 +162,12 @@ static const char *const kMsl =
     "struct UboColor { constant float4 *c [[id(0)]]; };\n"
     "fragment float4 f_ubo(constant UboColor &a [[buffer(0)]]) { return a.c[0]; }\n"
     "struct TexSlot0 { texture2d<float> t [[id(0)]]; };\n"
+    "struct VColor { float4 pos [[position]]; float4 color; };\n"
+    "vertex VColor v_read(uint n [[vertex_id]], constant TexSlot0 &a [[buffer(0)]]) {\n"
+    "    float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};\n"
+    "    return {float4(p[n], 0.5, 1.0), a.t.read(uint2(0))};\n"
+    "}\n"
+    "fragment float4 f_vcolor(VColor in [[stage_in]]) { return in.color; }\n"
     "fragment float4 f_sample_yellow(constant TexSlot0 &a [[buffer(0)]], float4 pos [[position]]) {\n"
     "    float4 v = a.t.read(uint2(pos.xy));\n"
     "    return float4(v.r, 1.0, 0.0, 1.0);\n"
@@ -409,6 +415,15 @@ int main(int argc, char **argv) { @autoreleasepool {
                (double)st.pool_depth_elided_bytes / 1048576.0);
         dc_free(&ch); free(px); free(gpu_mem); free(cpu_mem);
         return failed ? 1 : 0;
+    }
+
+    // The fallback scan uses the actual guest layout, including GOB padding.
+    {
+        tex_t rgba = make_tex(&gpu_pool, 771005, 0x4000000, 16, 256, NVN_FORMAT_RGBA8, 0);
+        tex_t r8 = make_tex(&gpu_pool, 771006, 0x4000000, 16, 256, NVN_FORMAT_R8, 0);
+        sd_att target = {.tex = rgba, .ov_ok = 1};
+        CHECK(rgba.L.size == r8.L.size && !sd_sub_covers(&target, &r8, NULL, 0),
+              "The fallback scan rejects equal-size R8 and RGBA8 layouts");
     }
 
     // ==================== RG-1: Unbounded TBDR dead-store & memoryless (> 1200 ops) ====================
@@ -682,6 +697,85 @@ int main(int argc, char **argv) { @autoreleasepool {
         mtl_reg_tex(pool.base + 11, NULL, NULL);
     }
 
+    // Both binds use all graphics bits. The second program supplies only
+    // the fragment stage, so the first program's vertex texture stays live.
+    {
+        NvShader *vs = mk_sh(lib, @"v_read", 0, "rg_vs_read");
+        vs->ae = [vs->fn newArgumentEncoderWithBufferIndex:0];
+        vs->rf.nb = 1;
+        vs->rf.b[0] = fs_samp_cp->rf.b[0];
+        prog_t vertex, fragment;
+        reg_prog(&vertex, 770016, vs, nil, nil);
+        reg_prog(&fragment, 770017, nil, mk_sh(lib, @"f_vcolor", 1, "rg_fs_vcolor"), nil);
+        // A single pair, then enough fragment binds to span a full batch.
+        for (int count = 1; count <= SRG_VS_BINDS + 1; count += SRG_VS_BINDS) {
+            dc_reset(&ch);
+            emit_rt(&ch, &rt_a, NULL, NULL);
+            emit_clear_c(&ch, 0, 0, 0, 0, 1);
+            emit_prog(&ch, &pg_green, 3);
+            emit_draw(&ch, 0, 3);
+            emit_rt(&ch, &rt_c, NULL, NULL);
+            emit_tex1(&ch, 0, 0, 10);
+            emit_prog(&ch, &vertex, 0x1f);
+            for (int i = 0; i < count; ++i) emit_prog(&ch, &fragment, 0x1f);
+            emit_draw(&ch, 0, 3);
+            emit_rt(&ch, &rt_a, NULL, NULL);
+            emit_clear_c(&ch, 0, 0, 0, 1, 1);
+            emit_prog(&ch, &pg_blue, 0x1f);
+            emit_draw(&ch, 0, 3);
+            emit_end(&ch);
+            submit_and_wait(&ch);
+            if (rg_enabled) {
+                int saw_a = 0;
+                if (g_srg.valid && g_srg.n_nodes == 3) {
+                    const nvn_rg_node_t *pass = &g_srg.nodes[1];
+                    for (uint32_t i = pass->edge_lo; i < pass->edge_hi; ++i)
+                        if ((g_srg.edges[i].access & NVN_RG_ACC_READ) && g_srg.res[g_srg.edges[i].res_id].serial == rt_a.serial) saw_a = 1;
+                }
+                CHECK(saw_a && !g_srg.nodes[0].dead_store_mask, "The retained VS reads A before the blue clear");
+            }
+            read_rgba8(tex_mtl(&rt_c), W, H, px);
+            CHECK(px_eq(px, W, 64, 64, 0, 255, 0, 255), "Fragment-only bind preserves the VS texture read");
+        }
+    }
+
+    // ORDER_FRAGMENTS leaves the first list's encoder open. The second
+    // list clears only A, even when depth is still attached.
+    for (int with_depth = 0; with_depth <= 1; ++with_depth) {
+        dchain_t tail;
+        dc_init(&tail, 4096);
+        emit_barrier(&tail, NVN_BARRIER_ORDER_FRAGMENTS_BIT);
+        emit_clear_c(&tail, 0, 1, 1, with_depth, 1);
+        emit_rt(&tail, &rt_c, NULL, NULL);
+        emit_tex1(&tail, 1, 0, 10);
+        emit_prog(&tail, &pg_samp_cp, 3);
+        emit_draw(&tail, 0, 3);
+        emit_end(&tail);
+        dc_reset(&ch);
+        emit_rt(&ch, &rt_a, NULL, with_depth ? &rt_d : NULL);
+        emit_clear_c(&ch, 0, 0, 0, 0, 1);
+        if (with_depth) emit_clear_ds(&ch, 1.0f, 0);
+        emit_prog(&ch, &pg_red, 3);
+        emit_draw(&ch, 0, 3);
+        emit_end(&ch);
+        uint64_t rest = (uintptr_t)tail.p;
+        uint64_t before = g_stat_pass;
+        mtl_sub_begin();
+        mtl_exec_rest(&rest, 1);
+        mtl_exec(ch.p);
+        if (rg_enabled) CHECK(g_srg.valid && g_srg.n_nodes == 4 && g_srg.nodes[1].kind == NVN_RG_NODE_SYNC
+                              && !(g_srg.nodes[0].dead_store_mask & 1u) && !(g_srg.nodes[0].memoryless_mask & 1u),
+                              "Shared encoder stores A across ORDER_FRAGMENTS");
+        mtl_exec_rest(NULL, 0);
+        mtl_exec(tail.p);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "Both lists complete");
+        CHECK(g_stat_pass - before == 2, "The color clear shares the first encoder");
+        read_rgba8(tex_mtl(&rt_c), W, H, px);
+        CHECK(px_eq(px, W, 64, 64, 255, 255, with_depth ? 255 : 0, 255),
+              with_depth ? "Next pass sees the white clear of A with depth attached" : "Next pass sees the yellow clear of A");
+        dc_free(&tail);
+    }
+
     // A queued fence exposes the prefix, even if the following list starts
     // with an unconditional full clear. Exercise the same collector as nq_worker.
     {
@@ -730,6 +824,30 @@ int main(int argc, char **argv) { @autoreleasepool {
             srg_ingest_submission(ch.p);
             CHECK(g_srg.valid && g_srg.epoch != before && g_srg.n_nodes == 1
                   && !g_srg.nodes[0].dead_store_mask, "Shorter queue lookahead invalidates a cached suffix");
+            // The same queued list can survive an unrelated registration.
+            // Removing a referenced TID keeps its serial but must re-ingest.
+            dc_reset(&ch);
+            emit_rt(&ch, &rt_c, NULL, NULL);
+            emit_prog(&ch, &pg_samp_cp, 3);
+            emit_tex1(&ch, 1, 0, 77);
+            emit_draw(&ch, 0, 3);
+            emit_end(&ch);
+            for (int used = 0; used <= 1; ++used) {
+                srg_reset_sub();
+                mtl_reg_tex(77, &rt_a, NULL);
+                mtl_reg_tex(78, &rt_b, NULL);
+                mtl_exec_rest(window, 1);
+                srg_ingest_submission(first.p);
+                before = g_srg.epoch;
+                mtl_reg_tex_gone(used ? 77 : 78);
+                mtl_exec_rest(NULL, 0);
+                srg_ingest_submission(ch.p);
+                CHECK(g_srg.valid && (g_srg.epoch != before) == used,
+                      "Only a change to the referenced registration invalidates this queued list");
+                if (used) CHECK(g_srg.nodes[0].flags & NVN_RG_NF_OPAQUE_READ, "Gone texture becomes opaque");
+            }
+            mtl_reg_tex(77, NULL, NULL);
+            mtl_reg_tex(78, NULL, NULL);
             srg_reset_sub();
             dc_free(&first);
         }
@@ -846,6 +964,26 @@ int main(int argc, char **argv) { @autoreleasepool {
         unsigned prev_ihn = g_image_heap_n;
         g_image_heap_n = prev_ihn + 1;
         ad_clear();
+        if (rg_enabled) {
+            MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+            d.colorAttachments[0].texture = aliased_w;
+            d.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+            g_ad_mask = 1;
+            g_ad_noted = ad_note_start(d, 1, 1);
+            CHECK(g_ad_pending == 1 && !g_ad_n, "Unknown tile store is pending until encoder end");
+            ad_finish_notes(1);
+            CHECK(!g_ad_n && !g_ad_pending && !g_ad_mask, "DontCare publishes no new heap writer");
+            g_ad_mask = 1;
+            g_ad_noted = ad_note_start(d, 1, 1);
+            ad_clear(); // a barrier before a draw cannot discharge the later tile store
+            ad_finish_notes(0);
+            d.colorAttachments[0].texture = aliased_r;
+            CHECK(ad_pass(d, 1), "Stored tile remains dirty after a mid-pass barrier");
+            g_ad_noted = ad_note_start(d, 1, 1);
+            ad_finish_notes(1);
+            CHECK(ad_pass(d, 1), "Discarding a second tenant preserves the earlier writer");
+            ad_clear();
+        }
 
         uint32_t *cs_dst = (uint32_t *)((uint8_t *)cpu_mem + 0x1000);
         mtl_rg_stats_reset();
@@ -913,6 +1051,57 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK(px_eq(px, W, 64, 64, 0, 255, 0, 255), "Third pass reads green through the distinct heap alias");
         g_image_heap_n = prev_ihn;
         res_remove(aliased_w); res_remove(aliased_r); res_remove(heap);
+    }
+
+    // A later pool read must see the earlier clear, without spilling B
+    // between its two draws. The matching load of B stays in its own pass.
+    if (lc_sel_on()) {
+        uint32_t *tid = (uint32_t *)((uint8_t *)cpu_mem + 0x8000);
+        *tid = 10;
+        dc_reset(&ch);
+        emit_vp(&ch, (float)W, (float)H);
+        emit_scissor(&ch, 0, 0, (int)W, (int)H);
+        emit_chmask(&ch, 0xffffffffu);
+        emit_ds(&ch, 0, 0, NVN_DEPTH_FUNC_ALWAYS);
+        emit_rt(&ch, &rt_a, NULL, NULL);
+        emit_clear_c(&ch, 0, 1, 0, 0, 1);
+        emit_rt(&ch, &rt_b, NULL, NULL);
+        emit_barrier(&ch, NVN_BARRIER_INVALIDATE_TEXTURE_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT);
+        emit_prog(&ch, &pg_green, 3);
+        emit_draw(&ch, 0, 3);
+        emit_ubo(&ch, 1, 0, (uint64_t)(uintptr_t)tid, 64);
+        emit_prog(&ch, &pg_pool_d, 3);
+        emit_draw(&ch, 0, 3);
+        emit_end(&ch);
+        uint64_t before = g_stat_pass;
+        submit_and_wait(&ch);
+        if (rg_enabled) CHECK(g_stat_pass - before == 2, "Pool read lands the older clear before opening B");
+        read_rgba8(tex_mtl(&rt_b), W, H, px);
+        CHECK(px_eq(px, W, 64, 64, 255, 0, 0, 255), "The late pool read sees the red clear");
+    }
+
+    // A direct read of a waiting clear can split the encoder, even when
+    // the graph sees a later full overwrite of both depth and stencil.
+    if (lc_sel_on()) {
+        dc_reset(&ch);
+        emit_rt(&ch, &rt_a, NULL, NULL);
+        emit_clear_c(&ch, 0, 0, 1, 0, 1);
+        emit_rt(&ch, &rt_b, NULL, &rt_d);
+        emit_clear_ds(&ch, 1.0f, 0);
+        emit_ds(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
+        emit_prog(&ch, &pg_red, 3);
+        emit_draw(&ch, 0, 3);
+        emit_ds(&ch, 1, 0, NVN_DEPTH_FUNC_EQUAL);
+        emit_tex1(&ch, 1, 0, 10);
+        emit_prog(&ch, &pg_samp_cp, 3);
+        emit_draw(&ch, 0, 3);
+        emit_clear_ds(&ch, 1.0f, 0);
+        emit_end(&ch);
+        uint64_t landed = g_lc_landed, ml = g_mless_atts;
+        submit_and_wait(&ch);
+        CHECK(g_lc_landed > landed && g_mless_atts == ml, "Deferred A cannot split a memoryless depth pass");
+        read_rgba8(tex_mtl(&rt_b), W, H, px);
+        CHECK(px_eq(px, W, 64, 64, 0, 255, 0, 255), "The direct read passes EQUAL against the first draw's depth");
     }
 
     // ==================== RG-5: fb_pool_depth read-only tail elision & dirty-rect partial copy ====================
@@ -1157,12 +1346,17 @@ int main(int argc, char **argv) { @autoreleasepool {
         dc_free(&tail);
 
         NvProg *old = [NvProg new], *fresh = [NvProg new];
+        srg_programs refs = {0};
         prog_serial_put(770015, old);
         CHECK(srg_peek_prog_ref(770015) == old, "Program cache warmed");
+        CHECK(srg_walk_program(&refs, 770015, 0) == (__bridge void *)old, "Walk retains the resolved program");
         prog_serial_put(770015, fresh);
         CHECK(srg_peek_prog_ref(770015) == fresh, "Program generation invalidates a reused serial");
+        CHECK(srg_walk_program(&refs, 770015, 1) == (__bridge void *)fresh, "Stage lookup observes a replacement during the walk");
         prog_serial_del(770015);
         CHECK(!srg_peek_prog_ref(770015), "Deleted program does not survive in the graph cache");
+        CHECK(!srg_walk_program(&refs, 770015, 0) && refs.collision[1] == fresh,
+              "Another stage keeps its reference even after the program was removed");
         mtl_reg_tex(77, &rt_b, NULL);
         nvn_rg_reset(&g_srg, 0, 0);
         int32_t idx = nvn_rg_add_node(&g_srg, NVN_RG_NODE_COMPUTE, ch.p, 0);
@@ -1170,6 +1364,62 @@ int main(int argc, char **argv) { @autoreleasepool {
         mtl_reg_tex_gone(77);
         CHECK(!srg_add_tid_edge(NULL, idx, 77, NVN_RG_ACC_READ, 0, NULL), "Gone registration rejects a cached TID");
         mtl_reg_tex(77, NULL, NULL);
+
+        if (ubd_on()) {
+            // After a wide dependency set, even an omitted plain read can
+            // observe the previous pass. Its binding survives into the next.
+            dc_reset(&ch);
+            emit_rt(&ch, &rt_a, NULL, NULL);
+            emit_clear_c(&ch, 0, 1, 0, 0, 1);
+            emit_prog(&ch, &pg_red, 3);
+            emit_draw(&ch, 0, 3);
+            emit_rt(&ch, &rt_b, NULL, NULL);
+            emit_draw(&ch, 0, 3);
+            for (int i = 0; i < 256; ++i) {
+                uint64_t update[] = {(uintptr_t)cpu_mem + 16 * i, 8, 0};
+                emit_op(&ch, OP_UPDATE_UB, update, sizeof update);
+            }
+            mtl_reg_tex(77, &rt_a, NULL);
+            emit_prog(&ch, &pg_samp_cp, 3);
+            emit_tex1(&ch, 1, 0, 77);
+            emit_draw(&ch, 0, 3);
+            emit_rt(&ch, &rt_c, NULL, NULL);
+            emit_draw(&ch, 0, 3);
+            emit_rt(&ch, &rt_a, NULL, NULL);
+            emit_clear_c(&ch, 0, 0, 1, 0, 1);
+            emit_prog(&ch, &pg_green, 3);
+            emit_draw(&ch, 0, 3);
+            emit_end(&ch);
+            srg_reset_sub();
+            srg_ingest_submission(ch.p);
+            CHECK(g_srg.valid && g_srg.n_nodes == 4 && (g_srg.nodes[1].flags & NVN_RG_NF_WIDE_READ)
+                  && !g_srg.nodes[1].att[0].ov_ok && !g_srg.nodes[0].dead_store_mask,
+                  "Summarized reads retain the preceding store and prevent feedback promotion");
+            CHECK(g_srg.n_nodes >= 3 && g_srg.nodes[2].edge_lo < g_srg.nodes[2].edge_hi
+                  && g_srg.res[g_srg.edges[g_srg.nodes[2].edge_lo].res_id].serial == rt_a.serial,
+                  "Next pass resolves the binding from the summarized draw");
+            mtl_reg_tex(77, NULL, NULL);
+            srg_reset_sub();
+        }
+
+        // A direct read-only SSBO is still a WAR dependency, even when
+        // the range cannot alias a texture. Only changed slots are emitted.
+        NvShader *read_buf = [NvShader new];
+        read_buf->stage = 1;
+        read_buf->rf.nb = 1;
+        read_buf->rf.b[0] = (nvn_rbind){.kind=NVN_RB_SBUFP, .reg=3};
+        sd_scan_st bindings = {0};
+        bindings.ssbo_copied = 1;
+        bindings.ssbo[1][3] = (p_bind_buf){.stage=1, .index=3, .addr=(uintptr_t)cpu_mem, .size=64};
+        nvn_rg_reset(&g_srg, 0, 0);
+        idx = nvn_rg_add_node(&g_srg, NVN_RG_NODE_PASS, ch.p, 0);
+        srg_add_stage_edges(&bindings, idx, 1, read_buf, 0, 0, 1, 0, 1, 0);
+        CHECK(!g_srg.n_edges && read_buf->rg_ssbo_mask == 8 && !read_buf->rg_complex_buf,
+              "Reflection isolates the direct SSBO slot");
+        srg_add_stage_edges(&bindings, idx, 1, read_buf, 0, 0, 1, 0, 8, 0);
+        CHECK(g_srg.n_edges == 1 && g_srg.edges[0].access == NVN_RG_ACC_READ
+              && g_srg.res[g_srg.edges[0].res_id].mem_lo == (uintptr_t)cpu_mem,
+              "A direct SSBO read reaches the hazard solver");
 
         // Two independent 16 KiB pools share one cache page. Only the
         // second pool backs a buffer texture, so only it emits a read.
@@ -1190,13 +1440,21 @@ int main(int argc, char **argv) { @autoreleasepool {
         srg_refresh_meta_gens(atomic_load(&g_ser_gen), nvn_sparse_gen(), pool_gen_cur(), 1);
         uint32_t gen = g_srg_buf_meta_gen;
         nvn_rg_reset(&g_srg, 1, 0);
-        g_srg_edge_node = NVN_RG_NODE_NONE;
         idx = nvn_rg_add_node(&g_srg, NVN_RG_NODE_PASS, ch.p, 0);
         srg_ubo_emit_if_aliased(idx, (uintptr_t)page, 64, 1);
         CHECK(g_srg.n_edges == 0, "First pool on page is clean");
         srg_ubo_emit_if_aliased(idx, (uintptr_t)other, 64, 1);
         CHECK(g_srg.n_edges == 1 && g_srg.res[g_srg.edges[0].res_id].mem_lo == (uintptr_t)other,
               "Second pool on page has its own alias decision");
+        res_remove(view);
+        CHECK(mtl_addr((uintptr_t)page, 16384, &mb, &offset), "First UBO pool resolves");
+        view = [(__bridge id<MTLBuffer>)mb newTextureWithDescriptor:td offset:offset bytesPerRow:256];
+        res_add(view);
+        srg_refresh_meta_gens(atomic_load(&g_ser_gen), nvn_sparse_gen(), pool_gen_cur(), 1);
+        CHECK(g_srg_buf_meta_gen != gen, "Equal-count buffer texture replacement invalidates page screens");
+        srg_ubo_emit_if_aliased(idx, (uintptr_t)page, 64, 1);
+        CHECK(g_srg.n_edges == 2, "Replacement now aliases the first pool");
+        gen = g_srg_buf_meta_gen;
         mtl_pool_del(page);
         mtl_pool_add(page, 16384);
         srg_refresh_meta_gens(atomic_load(&g_ser_gen), nvn_sparse_gen(), pool_gen_cur(), 1);
@@ -1219,17 +1477,30 @@ int main(int argc, char **argv) { @autoreleasepool {
         srg_reset_sub();
     }
 
-    // Two queues leave different targets and programs bound. The next
-    // command buffer on the first queue contains only a draw.
+    // Queue 901 changes its compute program while 902 owns the graphics
+    // state. Leave separate black strips for the two draws without rebinds.
     for (int k = 0; k < 3; k++) {
         mtl_queue_activate(k == 1 ? 902 : 901);
+        if (k == 2) {
+            dc_reset(&ch);
+            emit_prog(&ch, &pg_cs_magic, 0x20);
+            emit_ssbo(&ch, 5, 0, (uintptr_t)cpu_mem + 0x1000, 256);
+            emit_dispatch(&ch, 1, 1, 1);
+            emit_end(&ch);
+            submit_and_wait(&ch);
+        }
         dc_reset(&ch);
         if (k < 2) {
             emit_vp(&ch, W, H);
             emit_rt(&ch, k ? &rt_b : &rt_a, NULL, NULL);
             emit_prog(&ch, k ? &pg_blue : &pg_red, 3);
+            if (!k) {
+                emit_clear_c(&ch, 0, 0, 0, 0, 1);
+                emit_scissor(&ch, 0, 0, 32, H);
+            }
         }
         emit_draw(&ch, 0, 3);
+        if (!k) emit_scissor(&ch, 32, 0, 64, H);
         emit_end(&ch);
         submit_and_wait(&ch);
         if (rg_enabled && k == 2) {
@@ -1237,8 +1508,45 @@ int main(int argc, char **argv) { @autoreleasepool {
             CHECK(rid >= 0 && g_srg.res[rid].serial == rt_a.serial, "Lookahead uses the resumed queue's saved target");
         }
     }
+    read_rgba8(tex_mtl(&rt_a), W, H, px);
+    CHECK(px_eq(px, W, 64, 64, 255, 0, 0, 255) && px_eq(px, W, 112, 64, 0, 0, 0, 255),
+          "Queue 901 kept its red program across the compute submission");
+    mtl_queue_activate(903);
+    dc_reset(&ch);
+    emit_prog(&ch, &pg_cs_magic, 0x20);
+    emit_end(&ch);
+    submit_and_wait(&ch);
+    CHECK(g_gfx_owner != g_active_queue && !g_active_queue->has_gfx, "Compute-only queue leaves graphics state in place");
+    mtl_queue_forget(903);
+    mtl_queue_activate(901);
+    dc_reset(&ch);
+    emit_scissor(&ch, 96, 0, 32, H);
+    emit_draw(&ch, 0, 3);
+    emit_end(&ch);
+    submit_and_wait(&ch);
+    read_rgba8(tex_mtl(&rt_a), W, H, px);
+    CHECK(px_eq(px, W, 112, 64, 255, 0, 0, 255), "Queue 901 draws to A after compute queue 903 is destroyed");
     mtl_queue_forget(902);
+
+    // Queue 904 has only compute bindings when the active queue is destroyed.
+    uint32_t *cs_dst = (uint32_t *)((uint8_t *)cpu_mem + 0x2000);
+    *cs_dst = 0;
+    mtl_queue_activate(904);
+    dc_reset(&ch);
+    emit_prog(&ch, &pg_cs_magic, 0x20);
+    emit_ssbo(&ch, 5, 0, (uintptr_t)cs_dst, 256);
+    emit_end(&ch);
+    submit_and_wait(&ch);
+    CHECK(!g_active_queue->gfx_inited, "Queue 904 has never acquired graphics state");
+    mtl_queue_activate(901);
     mtl_queue_forget(901);
+    mtl_queue_activate(904);
+    dc_reset(&ch);
+    emit_dispatch(&ch, 1, 1, 1);
+    emit_end(&ch);
+    submit_and_wait(&ch);
+    CHECK(*cs_dst == 0x12345678u, "Queue 904 dispatches without rebinding after queue 901 is destroyed");
+    mtl_queue_forget(904);
 
     dc_free(&ch);
     free(px);
