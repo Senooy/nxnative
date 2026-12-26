@@ -29,7 +29,7 @@ static void tf_pass_end(void) {   // before any other encoder of the command buf
     for (int i = 0; i < n; i++) { void *buffer; uint64_t off, gpu;
         memcpy((uint8_t *)buf.contents + so + (size_t)i * 32, g_tf_save[i].st, 32);
         if (!mtl_gpu_addr(g_tf_save[i].ctl, 32, &buffer, &off, &gpu)) { RED_ONCE(103, "transform feedback control buffer is outside a memory pool"); continue; }
-        enc_b_copy_buffer(blit_buf(0,0,g_tf_save[i].ctl,g_tf_save[i].ctl+32), buf, so + (size_t)i * 32, (__bridge id<MTLBuffer>)buffer, off, 32); }
+        blit_copy_buffer(0, g_tf_save[i].ctl, buf, so + (size_t)i * 32, (__bridge id<MTLBuffer>)buffer, off, 32); }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
 void mtl_tf_stats(uint64_t v[4]) { v[0] = g_tf_ncpu; v[1] = g_tf_ngpu; v[2] = g_tf_npass; v[3] = g_tf_nbar; }
@@ -56,11 +56,11 @@ static void tf_state_gpu(const p_tf_state *b) {
     } else if (b->ctl) {
         void *buffer; uint64_t off, gpu;
         if (!mtl_gpu_addr(b->ctl, 32, &buffer, &off, &gpu)) { RED_ONCE(103, "transform feedback control buffer is outside a memory pool"); return; }
-        if (b->what == 3) { enc_b_copy_buffer(blit_buf(b->ctl,b->ctl+32,0,0), (__bridge id<MTLBuffer>)buffer, off, g_tf_state, 0, 32); g_tf_known = 0; }
+        if (b->what == 3) { blit_copy_buffer(b->ctl, 0, (__bridge id<MTLBuffer>)buffer, off, g_tf_state, 0, 32); g_tf_known = 0; }
         else if (g_tf_known) {   // the saved state is the CPU's: the same bytes tf_prepare would have left in g_tf_state
             id<MTLBuffer> buf; size_t so = arena_alloc(32, &buf); memcpy((uint8_t *)buf.contents + so, g_tf_cpu, 32);
-            enc_b_copy_buffer(blit_buf(0,0,b->ctl,b->ctl+32), buf, so, (__bridge id<MTLBuffer>)buffer, off, 32); pend_add(b->ctl,32,4); }
-        else { enc_b_copy_buffer(blit_buf(0,0,b->ctl,b->ctl+32), g_tf_state, 0, (__bridge id<MTLBuffer>)buffer, off, 32); pend_add(b->ctl,32,4); }
+            blit_copy_buffer(0, b->ctl, buf, so, (__bridge id<MTLBuffer>)buffer, off, 32); pend_add(b->ctl,32,4); }
+        else { blit_copy_buffer(0, b->ctl, g_tf_state, 0, (__bridge id<MTLBuffer>)buffer, off, 32); pend_add(b->ctl,32,4); }
     }
     g_wr_epoch++; g_mdx_epoch++;
 }

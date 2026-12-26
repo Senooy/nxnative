@@ -5199,12 +5199,12 @@ static int buftex_overlaps(uint64_t lo, uint64_t hi) {
 }
 static inline void blit_ensure_alias(void) {
     if (!g_blit || g_blit_alias_flushed) return;
-    MTL4VisibilityOptions vis = resource_vis() | (g_blit_alias ? MTL4VisibilityOptionResourceAlias : 0);
+    MTL4VisibilityOptions vis = blit_vis();
     if (vis & MTL4VisibilityOptionResourceAlias) {
         [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis];
         ad_clear();
+        g_blit_alias_flushed = 1;
     }
-    g_blit_alias_flushed = 1;
 }
 static id<MTL4ComputeCommandEncoder> blit_open(void) {
     if (g_tf_enc) tf_pass_end();
@@ -5213,12 +5213,13 @@ static id<MTL4ComputeCommandEncoder> blit_open(void) {
         g_last_end_m4 = 0; g_last_end_blit_buf_only = 0;
         g_blit = enc_b_begin(g_cb);
         int opt = sync_opt_on();
-        MTL4VisibilityOptions vis = opt ? MTL4VisibilityOptionDevice : blit_vis();
-        if (!m4_prev_satisfies(vis, prev_m4, prev_buf_only)) [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis];
+        // A copy may read the previous encoder's ordinary buffer through a second Metal address.
+        MTL4VisibilityOptions vis = opt && !g_blit_alias ? MTL4VisibilityOptionDevice : blit_vis();
+        if (!m4_prev_satisfies(vis, prev_m4, prev_buf_only && !g_blit_alias)) [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis];
         gp_begin(g_blit, 'C', nil);
         g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; g_blit_tex_rw = 0; g_disp_tex_rw = 0;
         g_blit_buf_only = opt;
-        g_blit_alias_flushed = !opt || !(resource_vis() & MTL4VisibilityOptionResourceAlias);
+        g_blit_alias_flushed = prev_m4 == 2 || (vis & MTL4VisibilityOptionResourceAlias);
     }
     return g_blit;
 }
@@ -5272,13 +5273,22 @@ static int drw_hits(uint64_t lo, uint64_t n) { for (int i = 0; i < g_ndrw; i++) 
 static int drw_hits_backing(uint64_t lo, uint64_t n) {
     return drw_hits(lo, n) || (g_ndrw && nvn_sparse_backing_address_hits(lo, n, drw_hits));
 }
-static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64_t wlo, uint64_t whi) {
+// A no-copy wrapper or a deferred copy can use a different Metal buffer for the same
+// guest bytes. Only narrow visibility for the actual buffer in the current pool cache.
+static inline int blit_buf_may_alias(uint64_t lo, uint64_t hi, __unsafe_unretained id<MTLBuffer> buf) {
+    if (hi <= lo) return 0;
+    const pc_ent *p = pc_get(lo, hi - lo);
+    return !p || p->buf != buf || range_has_alias_buf(lo, hi);
+}
+// Zero guest address denotes a private staging endpoint.
+static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t wlo, uint64_t n, __unsafe_unretained id<MTLBuffer> src, __unsafe_unretained id<MTLBuffer> dst) {
+    uint64_t rhi = rlo ? rlo + n : 0, whi = wlo ? wlo + n : 0;
     if (wlo && whi > wlo) trst_note_write(wlo, whi - wlo, 1);
     g_wr_epoch++;
     if (wlo && whi > wlo) { drw_note(wlo, whi - wlo); g_wr_tracked++; }
     int r_bt = rhi > rlo && buftex_overlaps(rlo, rhi);
     int w_bt = buftex_overlaps(wlo, whi);
-    int need_alias = !sync_opt_on() || range_has_alias_buf(rlo, rhi) || range_has_alias_buf(wlo, whi) || r_bt || w_bt;
+    int need_alias = !sync_opt_on() || r_bt || w_bt || blit_buf_may_alias(rlo, rhi, src) || blit_buf_may_alias(wlo, whi, dst);
     if (need_alias) g_blit_alias = 1;   // before blit_raw, so an encoder it opens starts with alias visibility
     id<MTL4ComputeCommandEncoder> e = blit_raw();
     if (need_alias) { g_blit_alias = 1; blit_ensure_alias(); }   // again: blit_raw may have ended an encoder in between
@@ -5293,6 +5303,9 @@ static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64
     if (w_bt) g_blit_tex_rw |= 2;
     if (r_bt) g_blit_tex_rw |= 1;
     return e;
+}
+static inline void blit_copy_buffer(uint64_t rlo, uint64_t wlo, __unsafe_unretained id<MTLBuffer> src, NSUInteger so, __unsafe_unretained id<MTLBuffer> dst, NSUInteger doff, NSUInteger n) {
+    enc_b_copy_buffer(blit_buf(rlo, wlo, n, src, dst), src, so, dst, doff, n);
 }
 static int blit_ranges_need_alias(const uint64_t *lo, const uint64_t *hi, int n) {
     if (!sync_opt_on()) return 1;
@@ -5468,7 +5481,7 @@ static void draw_copy_flush(void) {
     g_ndraw_copy = 0;
     for (int i = 0; i < count; i++) {
         draw_copy *c = &g_draw_copy[i];
-        enc_b_copy_buffer(blit_buf(c->src, c->src + c->size, c->dst, c->dst + c->size), c->from, c->so, c->to, c->dof, c->size);
+        blit_copy_buffer(c->src, c->dst, c->from, c->so, c->to, c->dof, c->size);
         *c = (draw_copy){0};
     }
     enc_b_end(g_blit); g_blit = nil;
@@ -5498,7 +5511,7 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
         nvn_buffer_write_ranges(dst, n, buffer_copy_note);
         return;
     }
-    id<MTL4ComputeCommandEncoder> encoder = blit_buf(src, src + n, dst, dst + n);
+    id<MTL4ComputeCommandEncoder> encoder = blit_buf(src, dst, n, (__bridge id<MTLBuffer>)sb, (__bridge id<MTLBuffer>)db);
     if (src != dst) nvn_buffer_write_ranges(dst, n, buffer_copy_note);
     enc_b_copy_buffer(encoder, (__bridge id<MTLBuffer>)sb, so, (__bridge id<MTLBuffer>)db, dof, n);
 }
@@ -5659,7 +5672,7 @@ static void ubd_flush(void) {
     ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++; g_ubo_rc_gen++; g_hu_gen++;
     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
-        enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
+        blit_copy_buffer(0, e->lo, e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
 }
 // The bytes [lo, lo+n) as the deferred updates leave them (ubd_covers holds): for bindless handles read from uniform memory (ubo_handle)
 static void ubd_read(uint64_t lo, size_t n, void *out) {
@@ -6975,7 +6988,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
         int k = 0; for (int i = 0; i < g_nubd; i++) if (!(dst <= g_ubd[i].lo && g_ubd[i].hi <= dst + n)) g_ubd[k++] = g_ubd[i];
         g_nubd = k;
         g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; ubd_dirty(dst, dst + n); }   // see ubd_shadow
-    else { g_hu_gen++; enc_b_copy_buffer(blit_buf(0, 0, dst, dst + n), g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n); }
+    else { g_hu_gen++; blit_copy_buffer(0, dst, g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n); }
     g_ubs_off += need;
 }
 
@@ -6987,11 +7000,11 @@ static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, 
     post_shadow_wb(dst, n);
     pend_add(dst, n, 3); g_mdx_epoch++;
     uint8_t b0 = (uint8_t)value;
-    if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, 0, dst, dst + n) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
+    if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, dst, n, nil, (__bridge id<MTLBuffer>)db) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
     enum { PAT = 64 << 10 }; static __strong id<MTLBuffer> pat; static uint32_t pat_v; static int pat_ok;
     if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
         pat = [g_dev newBufferWithBytes:tmp length:PAT options:MTLResourceStorageModeShared]; free(tmp); pat_v = value; pat_ok = 1; res_add(pat); }
-    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
+    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; blit_copy_buffer(0, dst + off, pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
 }
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!n) return;

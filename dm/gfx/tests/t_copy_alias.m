@@ -30,14 +30,27 @@ static void separate_buffers(void) {
     id<MTLBuffer> io = [g_dev newBufferWithLength:pg options:MTLResourceStorageModeShared];
     CHECK(a && b && io && a.gpuAddress != b.gpuAddress, "one allocation has distinct GPU addresses");
     if (!a || !b || !io) abort(); res_add(a); res_add(b); res_add(io);
-    for (int split = 0; split < 2; split++) {
-        memset(mem, 0, pg); memset(io.contents, 0, pg); memset(io.contents, 0x6d, 256);
-        mtl_sub_begin();
-        enc_b_copy_buffer(blit_buf(0x10000, 0x10100, (uint64_t)mem, (uint64_t)mem + 256), io, 0, a, 0, 256);
-        if (split) { enc_b_end(g_blit); g_blit = nil; }
-        enc_b_copy_buffer(blit_buf((uint64_t)mem, (uint64_t)mem + 256, 0x20000, 0x20100), b, 0, io, 512, 256);
-        finish(); bytes((uint8_t *)io.contents + 512, io.contents, 256, "copy reads through a second no-copy buffer");
+    // A cached pool address alone cannot identify the Metal buffer used by a copy.
+    // Try two direct wrappers, then a pool buffer on just one side of the dependency.
+    void *pool = NULL; uint64_t off = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        if (mode == 1) {
+            mtl_pool_add(mem, pg);
+            if (!mtl_addr((uint64_t)mem, pg, &pool, &off) || !pool || off) abort();
+        }
+        id<MTLBuffer> writer = mode == 1 ? (__bridge id<MTLBuffer>)pool : a;
+        id<MTLBuffer> reader = mode == 2 ? (__bridge id<MTLBuffer>)pool : b;
+        for (int split = 0; split < 2; split++) {
+            memset(mem, 0, pg); memset(io.contents, 0, pg); memset(io.contents, 0x6d + mode * 2 + split, 256);
+            mtl_sub_begin();
+            blit_copy_buffer(0, (uint64_t)mem, io, 0, writer, 0, 256);
+            if (mode == 1 && sync_opt_on()) CHECK(!g_blit_alias, "ordinary pool write keeps device-only visibility");
+            if (split) { enc_b_end(g_blit); g_blit = nil; }
+            blit_copy_buffer((uint64_t)mem, 0, reader, 0, io, 512, 256);
+            finish(); bytes((uint8_t *)io.contents + 512, io.contents, 256, "copy reads through a second no-copy buffer");
+        }
     }
+    mtl_pool_del(mem); defer_drain();
     res_remove(a); res_remove(b); res_remove(io); a = b = nil; munmap(mem, pg);
 }
 static void sparse_copies(void) {
