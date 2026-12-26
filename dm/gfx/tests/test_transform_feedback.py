@@ -37,14 +37,22 @@ def fixture(geometry=False):
     return SOURCE + scope['vs_tf'](SOURCE, LAYOUT, geometry)
 
 
+def write_fixtures(source):
+    source.write_text(fixture())
+    Path(str(source) + '.geo').write_text(fixture(True))
+    Path(str(source) + '.split').write_text(SOURCE + scope['vs_tf'](SOURCE, SPLIT_LAYOUT))
+    stream = SOURCE.replace('vertex main0_out main0(uint n [[vertex_id]]) {', '''struct Input { float value [[attribute(0)]]; };
+vertex main0_out main0(Input in [[stage_in]]) {
+    uint n = uint(in.value);''')
+    Path(str(source) + '.stream').write_text(stream + scope['vs_tf'](stream, LAYOUT))
+
+
 class FeedbackTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('DM_TEST_TRANSFORM_FEEDBACK'), 'set DM_TEST_TRANSFORM_FEEDBACK to the native t_transform_feedback executable')
     def test_native_gpu_replay(self):
         with tempfile.TemporaryDirectory(prefix='feedback_') as directory:
             source = Path(directory) / 'feedback.metal'
-            source.write_text(fixture())
-            Path(str(source) + '.geo').write_text(fixture(True))
-            Path(str(source) + '.split').write_text(SOURCE + scope['vs_tf'](SOURCE, SPLIT_LAYOUT))
+            write_fixtures(source)
             result = subprocess.run([os.environ['DM_TEST_TRANSFORM_FEEDBACK'], str(source)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             # the same replay with every capture through tf_prepare in a pass of its own
@@ -157,8 +165,6 @@ class FeedbackTests(unittest.TestCase):
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--fixture':
-        Path(sys.argv[2]).write_text(fixture())
-        Path(sys.argv[2] + '.geo').write_text(fixture(True))
-        Path(sys.argv[2] + '.split').write_text(SOURCE + scope['vs_tf'](SOURCE, SPLIT_LAYOUT))
+        write_fixtures(Path(sys.argv[2]))
     else:
         unittest.main()
