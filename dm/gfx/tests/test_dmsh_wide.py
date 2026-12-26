@@ -219,6 +219,7 @@ class ConstantReads(unittest.TestCase):
 
     def test_element_pointer_escapes(self):
         for use in ('f(&(*spvDescriptorSet0.fp_s0)._m0[0])', 'f(&((*spvDescriptorSet0.fp_s0)._m0[0]))',
+                    'f(& \n( ( (*spvDescriptorSet0.fp_s0)._m0[0] )))', '*(const device packed_uint3*)& ((*spvDescriptorSet0.fp_s0)._m0[0])',
                     '*(const device float*)&(*spvDescriptorSet0.fp_s0)._m0[0]'):
             with self.subTest(use=use):
                 src = self.SRC + f'    float _11 = {use};\n'
