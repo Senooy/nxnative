@@ -15798,7 +15798,12 @@ static void *rp_begin_ex_(int clear_only) {
         vrs_rrm_ent *rrm = NULL;
         id<MTLTexture> dt_v = (att_mask & AD_MASK_DEPTH) ? pd.depthAttachment.texture : nil;
         id<MTLTexture> st_v = (att_mask & AD_MASK_STENCIL) ? pd.stencilAttachment.texture : nil;
-        if (vm > 0 && !g_classic && !clear_only && !bare && !g_rp_layered && !g_sm_pass && !g_fsp_pass && !g_rp_aw
+        // Start foveation on colour passes. A standalone depth map would need a copy and a
+        // full-screen depth export before sampling, and its edges need full coverage. A depth
+        // continuation can still load an existing physical target with the same map below.
+        if (vm > 0 && ((att_mask & AD_MASK_COLOR & ~mless_c)
+                       || (dt_v && !mless_d && g_nvrs_live && pd.depthAttachment.loadAction == MTLLoadActionLoad))
+            && !g_classic && !clear_only && !bare && !g_rp_layered && !g_sm_pass && !g_fsp_pass && !g_rp_aw
             && !g_fb_tiled_bar && !g_nrtm && !g_nbcp && !g_nbcrt && pw >= 960 && ph >= 540 && !st_v) {
             vrs_rrm_ent *cand_rrm = vrs_rrm_get(pw, ph, vm);
             int ok = cand_rrm != NULL;

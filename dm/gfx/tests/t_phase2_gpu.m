@@ -10,6 +10,7 @@
 //    - Adversarial hazard: OP_UPDATE_UB dirtying the UBO read by a later NVN_RB_TEXU draw conservatively rejects memoryless/DontCare.
 //    - Positive + hazard: OP_DISPATCH reading unrelated texture B allows DontCare/memoryless on A; reading A rejects both.
 // 3. Opt-in Hardware Foveated VRS (DM_NVN_VRS=1 or 2):
+//    - A standalone depth pass stays full size. A depth load continues an existing physical map.
 //    - Eligible 1280x720 private Color + Depth32Float pass runs with MTLRasterizationRateMap and mapped game scissor.
 //    - Second consecutive VRS pass on the same targets loads in VRS physical space with 0 intermediate resolves.
 //    - Lazy resolve via OP_COPY_T2T / readback expands to full 1280x720 with exact center & outer coverage (zero black band),
@@ -106,14 +107,26 @@ static void settle_all(void) {
     mtl_sub_begin();
 }
 
-static void read_rgba8_rect(id<MTLTexture> t, unsigned w, unsigned h, uint8_t *out) {
+static void draw_depth_only(const tex_t *depth, const prog_t *prog, int clear) {
+    chain_t c = {0};
+    emit_rt(&c, NULL, NULL, depth);
+    if (clear) emit_clear_ds(&c, 1.0, 0);
+    emit_scissor(&c, 0, 0, depth->d.width, depth->d.height);
+    emit_prog(&c, prog, 3);
+    emit_draw(&c, 0, 3);
+    emit_op(&c, OP_END, NULL, 0);
+    mtl_exec(c.p);
+    rp_end();
+}
+
+static void read_32bpp_rect(id<MTLTexture> t, unsigned w, unsigned h, void *out) {
     size_t bpr = ((size_t)w * 4u + 255u) & ~255ull;
     id<MTLBuffer> b = [g_dev newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
     res_add(b); res_commit();
     enc_b_copy_texture_buffer(blit(), t, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), b, 0, bpr, bpr * h);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "readback completes with zero GPU errors");
     const uint8_t *p = b.contents;
-    for (unsigned y = 0; y < h; y++) memcpy(out + (size_t)y * w * 4u, p + (size_t)y * bpr, (size_t)w * 4u);
+    for (unsigned y = 0; y < h; y++) memcpy((uint8_t *)out + (size_t)y * w * 4u, p + (size_t)y * bpr, (size_t)w * 4u);
     res_remove(b);
     mtl_sub_begin();
 }
@@ -317,7 +330,7 @@ int main(void) { @autoreleasepool {
         CHECK(g_mless_passes == mp0 && g_mless_atts == ma0 && g_sd_ov_n == ov0,
               "2c: NVN_RB_TEXU reading tmp_a inside OP_CALL blocks both memoryless and overwrite DontCare");
         uint8_t px64[64 * 64 * 4];
-        read_rgba8_rect(tex_mtl(&out_c2), 64, 64, px64);
+        read_32bpp_rect(tex_mtl(&out_c2), 64, 64, px64);
         int texu_ok = 1;
         for (int i = 0; i < 64 * 64; i++) {
             if (abs((int)px64[4 * i] - 64) > 3 || abs((int)px64[4 * i + 1] - 128) > 3 || abs((int)px64[4 * i + 2] - 191) > 3 || px64[4 * i + 3] != 255) {
@@ -350,7 +363,7 @@ int main(void) { @autoreleasepool {
         rp_end();
         CHECK(g_mless_passes == mp0 && g_mless_atts == ma0 && g_sd_ov_n == ov0,
               "2d: OP_UPDATE_UB dirtying UBO read by TEXU conservatively blocks memoryless & overwrite DontCare");
-        read_rgba8_rect(tex_mtl(&out_c2), 64, 64, px64);
+        read_32bpp_rect(tex_mtl(&out_c2), 64, 64, px64);
         int dirty_ok = 1;
         for (int i = 0; i < 64 * 64; i++) {
             if (abs((int)px64[4 * i] - 64) > 3 || abs((int)px64[4 * i + 1] - 128) > 3 || abs((int)px64[4 * i + 2] - 191) > 3 || px64[4 * i + 3] != 255) {
@@ -423,7 +436,8 @@ int main(void) { @autoreleasepool {
             "}\n"
             "fragment float4 fs_red(VOut in [[stage_in]]) {\n"
             "    return float4(1.0, 0.0, 0.0, 1.0);\n"
-            "}\n";
+            "}\n"
+            "fragment void fs_depth() {}\n";
         NSError *err = nil;
         id<MTLLibrary> vlib = [g_dev newLibraryWithSource:vsrc options:nil error:&err];
         CHECK(vlib != nil, "VRS test shaders compile");
@@ -437,6 +451,12 @@ int main(void) { @autoreleasepool {
         prv2->sh[1] = [NvShader new]; prv2->sh[1]->fn = [vlib newFunctionWithName:@"fs_red"]; prv2->sh[1]->stage = 1; prv2->sh[1]->lc_kind = 1;
         prv2->sh[1]->rf.color_known = 1; prv2->sh[1]->rf.color_mask = 0x1;
         serial_put(pv1.serial, prv1); serial_put(pv2.serial, prv2);
+        prog_t pvz = {.serial = 972102};
+        NvProg *prvz = [NvProg new];
+        prvz->sh[0] = prv1->sh[0];
+        prvz->sh[1] = [NvShader new]; prvz->sh[1]->fn = [vlib newFunctionWithName:@"fs_depth"];
+        prvz->sh[1]->stage = 1; prvz->sh[1]->lc_kind = 1; prvz->sh[1]->rf.color_known = 1;
+        serial_put(pvz.serial, prvz);
 
         const unsigned W = 1280, H = 720;
         tex_t vcol = make_tex(&gpu_pool, 972001, 40ull << 20, W, H, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
@@ -458,12 +478,22 @@ int main(void) { @autoreleasepool {
 
         mtl_set_frame(20); state_reset(); memset(&R, 0, sizeof R);
         uint64_t vp0 = g_vrs_passes, vr0 = g_vrs_resolves;
+        S.ds = (ds_st){.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LESS};
+        draw_depth_only(&vdep, &pvz, 1);
+        CHECK(g_vrs_passes == vp0 && g_vrs_resolves == vr0 && !g_nvrs_live,
+              "3: independent depth pass creates no rate map dependency or resolve");
+        float *z = malloc(nb);
+        read_32bpp_rect(tex_mtl(&vdep), W, H, z);
+        unsigned written = 0;
+        for (unsigned i = 0; i < W * H; i++) written += fabsf(z[i] - 0.35f) < 1e-5f;
+        CHECK(written == W * H, "3: standalone depth covers the entire logical target");
+        free(z);
+
         chain_t cv = {0};
         emit_rt(&cv, &vcol, NULL, &vdep);
         emit_clear_c(&cv, 0, 0, 0, 0, 1);
         emit_clear_ds(&cv, 1.0, 0);
         emit_scissor(&cv, 0, 0, (int)W, (int)H);   // exercises vrs_map_scissor under MTL_DEBUG_LAYER=1!
-        S.ds = (ds_st){.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LESS};
         emit_prog(&cv, &pv1, 3);
         emit_draw(&cv, 0, 3);
         emit_op(&cv, OP_END, NULL, 0);
@@ -483,6 +513,11 @@ int main(void) { @autoreleasepool {
         rp_end();
         CHECK(g_vrs_passes == vp0 + 2 && g_vrs_resolves == vr0,
               "3b: consecutive VRS pass on same targets stays in physical VRS space with 0 resolves");
+        mtl_sub_commit();
+        mtl_sub_begin();
+        draw_depth_only(&vdep, &pvz, 0);
+        CHECK(g_vrs_passes == vp0 + 3 && g_vrs_resolves == vr0 && g_nvrs_live == 2,
+              "3b1: a depth-only load reuses the previous submission's physical depth");
 
         // A run of new map dimensions must not retarget the two unresolved attachments.
         vrs_rrm_ent *pinned = vrs_rrm_get(W, H, vrs_mode());
@@ -512,7 +547,7 @@ int main(void) { @autoreleasepool {
         mtl_exec(cv4.p);
         rp_end();
         uint8_t *px_big = malloc((size_t)W * H * 4u);
-        read_rgba8_rect(tex_mtl(&vdst), W, H, px_big);
+        read_32bpp_rect(tex_mtl(&vdst), W, H, px_big);
         CHECK(g_nvrs_sc == 2 && g_vrs_sc[0].tex == wide_c && g_vrs_sc[1].tex == wide_d,
               "3c3: colour and depth reuse larger scratch textures without an allocation");
         int vrs_px_ok = 1;
@@ -549,7 +584,7 @@ int main(void) { @autoreleasepool {
         CHECK(!g_nvrs_sc && !g_vrs_sc[0].tex, "3i: critical pressure releases all cached physical scratch textures");
 
         mtl_tex_release(&vcol); mtl_tex_release(&vdep); mtl_tex_release(&vdst);
-        serial_del(pv1.serial); serial_del(pv2.serial);
+        serial_del(pv1.serial); serial_del(pv2.serial); serial_del(pvz.serial);
         settle_all();
     }
 
@@ -647,7 +682,7 @@ int main(void) { @autoreleasepool {
         mtl_exec(chk.p);
         rp_end();
         uint8_t px[W * H * 4];
-        read_rgba8_rect(tex_mtl(&c0), W, H, px);
+        read_32bpp_rect(tex_mtl(&c0), W, H, px);
         CHECK(abs((int)px[0] - 64) <= 2 && abs((int)px[1] - 128) <= 2 && abs((int)px[2] - 192) <= 2 && px[3] == 255,
               "4c: unwritten memoryless substitution preserved DRAM color (64,128,192,255) AND wrote real depth 0.4");
 
@@ -674,7 +709,7 @@ int main(void) { @autoreleasepool {
         emit_op(&guard2, OP_END, NULL, 0);
         mtl_exec(guard2.p);
         rp_end();
-        read_rgba8_rect(tex_mtl(&c0), W, H, px);
+        read_32bpp_rect(tex_mtl(&c0), W, H, px);
         CHECK(px[0] <= 2 && px[1] >= 253 && px[2] <= 2 && px[3] == 255,
               "4e: runtime unwritten_c_guard split mid-pass when chmask re-enabled and wrote green to real DRAM c0");
 
@@ -693,7 +728,7 @@ int main(void) { @autoreleasepool {
         emit_op(&guard4, OP_END, NULL, 0);
         mtl_exec(guard4.p);
         rp_flush();
-        read_rgba8_rect(tex_mtl(&c0), W, H, px);
+        read_32bpp_rect(tex_mtl(&c0), W, H, px);
         CHECK(px[0] >= 253 && px[1] <= 2 && px[2] <= 2 && px[3] == 255,
               "4g: mid-pass OP_CLEAR_COLOR split unwritten-color pass and cleared real DRAM c0 to red");
 
@@ -972,7 +1007,7 @@ int main(void) { @autoreleasepool {
         mtl_exec(chk.p);
         rp_end();
         uint8_t px[W * H * 4];
-        read_rgba8_rect(tex_mtl(&c0), W, H, px);
+        read_32bpp_rect(tex_mtl(&c0), W, H, px);
         CHECK(px[0] <= 2 && px[1] >= 253 && px[2] <= 2, "7c: DRAM depth 0.4 preserved across unused-depth elision (z=0.6 rejected, c0 stays green)");
 
         // Pass 4: Adversarial runtime guard (>512 state ops hides later dt=1/LESS draw + mid-pass OP_CLEAR_DS)!
@@ -990,7 +1025,7 @@ int main(void) { @autoreleasepool {
         emit_op(&adv, OP_END, NULL, 0);
         mtl_exec(adv.p);
         rp_end();
-        read_rgba8_rect(tex_mtl(&c0), W, H, px);
+        read_32bpp_rect(tex_mtl(&c0), W, H, px);
         CHECK(px[0] <= 2 && px[1] <= 2 && px[2] >= 253, "7d: mid-pass OP_CLEAR_DS + unused_d_guard splits cleanly and writes real depth/color");
 
         // Pass 5: CSH_BAR (ORDER_PRIMITIVES | INVALIDATE_TEXTURE = 0x11) + same-target OP_SET_RT compute hoist!

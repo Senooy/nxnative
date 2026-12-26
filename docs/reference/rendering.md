@@ -1384,6 +1384,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `hle_nvn.c` accepts the three calls and records nothing. Shading every pixel is the most any rate asks for, so the picture is the same or sharper, and the only cost is GPU time where the game meant to save it. This drops a feature rather than emulating it, and the choice is a platform limit.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md), every frame; [Splatoon Raiders](../../dm/games/0400380020056000/README.md), the palette.
 
+### Variable rate shading added a resolve to standalone depth passes
+
+- **Symptom:** with `DM_NVN_VRS=1` or `2`, a short depth-only pass takes longer to resolve than to draw.
+- **Cause:** starting a rate map on a depth target changes its physical coordinates. The next ordinary depth read needs a scratch copy and a full-size `fs_vrs_d` draw. A depth-only pass can have very little fragment work to save.
+- **Fix:** `rp_begin_ex_` starts a map only with a persistent colour attachment. A depth-only pass can continue a live map when it loads the same depth subresource in the same physical coordinates. `t_phase2_gpu` checks both full-size depth coverage and continuation without an intermediate resolve.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Variable rate shading recreated resolve textures as sizes changed
 
 - **Symptom:** with `DM_NVN_VRS` enabled, temporary texture and rate-map parameter buffer allocations keep recurring after warm-up.

@@ -342,7 +342,7 @@ DM_NVN_VCONV_CPU	switch	`=1` converts on the CPU every vertex format class chang
 DM_NVN_VCONV_KEEP	switch	`=0` turns off the kept vertex conversions (`vk_get`); `=<n>` sets the smallest range kept, in vertices (default 4096, which `=1` also gives)
 DM_NVN_VCONV_RANGE	switch	`0` / `1` overrides the default (`1`): CPU vertex conversion only over the vertices each draw reads instead of the whole bound range
 DM_NVN_VLOG	diagnostic	Set: logs each NVN memory pool as it is created (address, memory, size, flags) with a backtrace
-DM_NVN_VRS	switch	`=1` (mild) or `=2` (moderate) enables hardware foveated variable-rate shading (`MTLRasterizationRateMap`) on eligible 2D single-sample private passes >= 960x540 with lazy full-res resolve on reads/copies/present; default `0` (off)
+DM_NVN_VRS	switch	`=1` (mild) or `=2` (moderate) enables hardware foveated variable-rate shading (`MTLRasterizationRateMap`) on eligible private 2D single-sample colour passes >= 960x540. Depth-only loads can continue the same map. Reads, copies and present resolve to full size on demand. Default `0` (off)
 DM_NVN_VSDUMP	diagnostic	Output file for post-vertex captures; used with DM_NVN_VSDUMP_KEY and the frame/count bounds
 DM_NVN_VSDUMP_FROM	diagnostic	First presented frame eligible for a post-vertex capture (default 0)
 DM_NVN_VSDUMP_KEY	diagnostic	Vertex key to capture, or `*` for all eligible vertex shaders; storage-writing shaders are excluded

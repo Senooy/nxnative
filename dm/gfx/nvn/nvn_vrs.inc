@@ -1,8 +1,8 @@
 // ---------- Opt-in Hardware Foveated VRS (MTLRasterizationRateMap, Apple7+, DM_NVN_VRS=0|1|2) ----------
 // 0 = off (default, lossless visual parity), 1 = gentle foveated (~73% shading: center 50% 1x1, mid 0.75x, outer 0.5x),
 // 2 = strong foveated (~60% shading: center 40% 1x1, mid 0.625x, outer 0.5x).
-// Textures rendered with a VRS map stay in physical VRS coordinates across consecutive VRS passes and auto-resolve
-// via copy.metal (fs_vrs_c / fs_vrs_d) before any non-VRS read, copy, compute dispatch, or submission commit.
+// Live attachments keep their physical coordinates across submissions. A matching load can reuse the map.
+// A read in logical coordinates (sampling, copying or presenting) resolves the affected targets via copy.metal.
 static int vrs_mode(void) {
     static int m = -1;
     if (m < 0) {
