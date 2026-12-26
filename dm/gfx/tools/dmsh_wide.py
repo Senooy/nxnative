@@ -55,23 +55,21 @@ def _root(v, adds):   # (value, byte offset) the sums lead back to
 
 
 def wide_loads(msl):
-    if ' >> uint(2)' not in msl: return msl
+    if ' >> uint(2)));' not in msl: return msl   # the index definition (_IDX) required by both load forms
     ro = set(_RO.findall(msl))
     if not ro: return msl
     lines = msl.split('\n')
     adds, idx, signed, inside = {}, {}, {}, {}
     for ln in lines:
-        m = _ADD.match(ln)
-        if m: adds[m.group(1)] = (m.group(2), int(m.group(3))); continue
-        m = _IDX.match(ln)
-        if m: idx[m.group(1)] = m.group(2); continue
-        m = _SIGNED.match(ln)
-        if m: signed[m.group(1)] = m.group(2); continue
-        m = _INSIDE.match(ln)
-        if m: inside[m.group(1)] = m.group(2, 3, 4)   # (signed index, words before, words in all)
+        if ' = _' in ln and (m := _ADD.match(ln)): adds[m.group(1)] = (m.group(2), int(m.group(3)))
+        elif ' = uint(int(uint(' in ln and (m := _IDX.match(ln)): idx[m.group(1)] = m.group(2)
+        elif ' = int(_' in ln and (m := _SIGNED.match(ln)): signed[m.group(1)] = m.group(2)
+        elif ' = (uint(' in ln and (m := _INSIDE.match(ln)): inside[m.group(1)] = m.group(2, 3, 4)   # (signed index, words before, words in all)
+    if not idx: return msl
     words, block = {}, 0   # (block, buffer, value, bound) → {byte offset: (line, match, bounded read's (signed index, before, total) or None)}
     for i, ln in enumerate(lines):
         if '{' in ln or '}' in ln or _WRITE.search(ln): block += 1; continue
+        if '(*spvDescriptorSet0.' not in ln: continue
         ms, bs = list(_LOAD.finditer(ln)), list(_BLOAD.finditer(ln))
         if len(ms) + len(bs) != 1: continue
         if ms:
@@ -114,8 +112,10 @@ def wide_loads(msl):
 # Count every mention of each buffer. Only direct word reads and the packed loads emitted by wide_loads can follow a promotion.
 _RO_DECL = re.compile(r'^\s*(const device) ' + _IDENT + r'\* (' + _BUF + r') \[\[id\(\d+\)\]\];', re.M)
 _STORAGE_NAME = re.compile(r'\b' + _BUF + r'\b')
-_WORD_READ = re.compile(r'(?:\*\((?P<cast>const device) packed_uint[234]\*\)(?=&\(\*))?'
-                        r'(?P<address>&\s*(?:\(\s*)*)?\(\*spvDescriptorSet0\.(?P<buf>' + _BUF + r')\)\._m0\[')
+# Each alternative has a mandatory first character. With two optional
+# prefixes the engine tried both at every character of the entire shader.
+_WORD_READ = re.compile(r'(?:\*\((?P<cast>const device) packed_uint[234]\*\)&\(|(?P<address>&\s*(?:\(\s*)*)\(|\()'
+                        r'\*spvDescriptorSet0\.(?P<buf>' + _BUF + r')\)\._m0\[')
 _DEVICE_REFERENCE = re.compile(r'\bdevice\s+([^;{}()&]*)&')
 
 
@@ -149,6 +149,8 @@ def constant_reads(msl, read_only, mode='fp'):
         if any(access['address'] and not access['cast'] for access in accesses): continue
         edits.append(decl.span(1))
         edits.extend(access.span('cast') for access in accesses if access['cast'])
-    for start, end in sorted(edits, reverse=True):
-        msl = msl[:start] + 'constant' + msl[end:]
-    return msl
+    if not edits: return msl
+    parts, pos = [], 0
+    for start, end in sorted(edits):
+        parts.extend((msl[pos:start], 'constant')); pos = end
+    return ''.join(parts) + msl[pos:]

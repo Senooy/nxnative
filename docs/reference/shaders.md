@@ -369,6 +369,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Umineko 1.0.3 (`01006A300BA2C000`, no profile yet; [issue #3838](https://github.com/seedds/nxnative/issues/3838)), [TSUKIHIME A piece of blue glass moon](../../dm/games/010057A01E4D4000/README.md) 1.0.2 (`NXCX`), and [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md) 1.0.1 (`.rmdp`).
 - **Check:** `dm/tools/tests/test_split_big_files.py` and `dm/tools/tests/test_split_nxcx.py` compare the chunked mapped scan against the whole read from a folder and from a RomFS image (unknown containers with chance signatures, embedded shaders including chunk-boundary straddlers, `scan_blob`-only header formats, header-claimed readers, single-pass byte count, and mapping close on return and error). `test_romfs_read.py` checks membership on both kinds of mapping.
 
+### Repeated searches during shader extraction and translation
+
+- **Symptom:** the split spends most of its CPU time searching decompressed files that contain no shaders. A source-only build takes longer than compiling the same set of shaders with Metal.
+- **Cause:** the generic reader searched each buffer once per signature. Source-only translation ran the Python finishing passes in threads sharing one interpreter. Some passes searched the entire source for every pool member or texture coordinate, or collected the same assignment counts twice.
+- **Fix:** `shader_split.py` reads the header without read-ahead. For buffers of at least 1 KiB, `shader_scan.c` can reject all the signatures in one pass. Every four-byte prefix contains a two-byte pair starting at a multiple of three. Python checks the full signatures on a possible hit and does the original search if the native helper is unavailable. The [large-file scan](#a-large-file-no-reader-takes-is-read-whole-in-a-split-worker) stays separate. Source-only translation uses the same worker processes as offline compilation, without Metal or its precompiled header. The workers index float definitions per shader, search for literal pool members before reading their qualifier, and share write counts between discard checks.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game).
+
 ### Next Level Games HSOG programs
 
 - **Symptom:** the shader split finds zero shaders despite the game submitting NVN programs at boot.

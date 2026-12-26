@@ -1167,7 +1167,7 @@ if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pi
 BUILD_RT = bool(RT_KEYS) and (not want or not RT_KEYS.isdisjoint(want))
 keys = [key for key in keys if key not in RT_KEYS]   # when requested, the RT step rebuilds the current RT catalog
 NJ = int(os.environ.get('J', '8'))
-PROCS = 0 if SOURCE_ONLY else int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
+PROCS = int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
 BATCH = 4 * NJ   # shaders translated and finished together: the next batch is translated while this one is finished, and a shader's working files go when it is (fin).
 # Minecraft Dungeons II, 15,826 shaders: at most 3,279 files under the build folder with batches of 256 removed whole, 68,230 before batches (Octopath Traveler 0's stopped build)
 # A full build starts from no shader outputs, a partial one from none of the keys it builds, so what a run leaves is what it built: every output is restored from the cache anyway.
@@ -1373,8 +1373,9 @@ def finished(*_):   # one more shader finished, for the progress
 COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, BC_STATS, SIDE_STATS, BF_STATS, PV_STATS, MTL.stats)
 def worker_start():
     global PROGRESS, STORE
-    assert SERVED is not None and isinstance(MTL, dmsh_mtlcache.Cache)
-    STORE = MTL.store = SERVED.worker()
+    assert SERVED is not None
+    STORE = SERVED.worker()   # source-only builds also stage their outputs through the parent
+    if isinstance(MTL, dmsh_mtlcache.Cache): MTL.store = STORE
     PROGRESS = None   # this build writes it, as the workers' shaders finish
 def fin_worker(key, wb, job, err):
     """fin in a worker process, given what translate left for the shader in this process (its job and c1, its translator error) → (fin's result, what it added to the counters)"""
@@ -1400,7 +1401,7 @@ def results(fs):   # → what fin returned for them, in their order (a worker's 
 SERVED = shader_cache.Served(STORE, PROCS) if PROCS and keys else None
 px = cf.ProcessPoolExecutor(PROCS, mp_context=multiprocessing.get_context('fork'), initializer=worker_start) if PROCS and keys else None
 if px:
-    if 'mac' in TARGETS: dmsh_pch.header(MAC_RUN + METAL_DEPTH)
+    if not SOURCE_ONLY and 'mac' in TARGETS: dmsh_pch.header(MAC_RUN + METAL_DEPTH)
     if IOSOUT: dmsh_pch.header(ios_metal.tools()[0] + ios_metal.DEPTH)
     px.submit(int).result()   # forks every worker now, while this process has no other thread
     assert SERVED is not None; SERVED.start()
