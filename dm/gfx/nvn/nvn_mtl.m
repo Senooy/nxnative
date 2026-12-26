@@ -2311,6 +2311,9 @@ void mtl_pool_addr_cand(const void *mem, uint64_t size, uint8_t kind) {
     int already = addr_meets(lo, hi);
     os_unfair_lock_unlock(&g_mu);
     if (!already) nvn_gmem_cand_add((uint64_t)lo, (uint64_t)hi, kind);
+    // An admitted pool has no candidate whose promotion could record the first
+    // buffer use. It may still be excluded as fully covered by textures.
+    else if (kind & NVN_GMEM_CAND_BUFINITORD) mtl_vtouch_add(mem, size);
 }
 void mtl_pool_unaddress(const void *mem, uint64_t size) {
     if (!mem || !size) return;

@@ -1130,6 +1130,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Check:** `t_sparse_seg` (151/151: full vs partial ordinary-pool coverage, late reclaim, texture finalize and `NVNbuffer` re-admission) and `t_geometry_hazards` (116/116: `geo_big_fits_contract`).
 - **Found on:** [Lies of P: Complete Edition](../../dm/games/0400F0E024D46000/README.md#found-on-this-game) (Apple M6 16 GB, macOS 27.3, `2560×1440` title screen: residency set `2,861 → 2,084 MB` (`−777 MB`), `gmem_map-only` resident pools `927 → 126 MB` (`−86.4%`), GPU-only texture wired guest duplicate `752.4 → 72.3 MB` (`−90.4%`), steady geometry scratch `338.7 → 201.4 MB` (`−40.5%`), peak boot geometry scratch `753 → 478 MB`, `0` slow residency commits).
 
+### First ordinary buffer in an admitted texture-only pool stays out of `gmem_map`
+
+- **Symptom:** After a block-linear texture fully covers an already addressed ordinary pool, creating its first NVNbuffer leaves the range absent from the raw pointer table until a direct buffer lookup.
+- **Cause:** With candidate pruning enabled, the first ordinary buffer deferred the touch to candidate promotion. `mtl_pool_addr_cand` skips registration for an already admitted range. No candidate remained to clear the [texture-only exclusion](#texture-only-ordinary-pools-in-gmem_map-and-unbounded-hoisted-geometry-scratch).
+- **Fix:** On an already admitted range, record the first ordinary buffer touch directly with `mtl_vtouch_add`. New ranges keep their lazy promotion. Only clearing a skipped range changes the pool generation.
+- **Check:** `t_sparse_seg` admits the range before the texture covers it and checks the raw table immediately after buffer initialization, without a direct lookup. `t_purgeable_residency` checks that new candidates still defer residency.
+- **Found on:** The synthetic ordinary-pool case in `t_sparse_seg` during the [Market shader checks](../../dm/games/0400486024DEC000/README.md#shaders). No in-game symptom was identified.
+
 ### Partially texture-covered sparse virtual segments dropped from `gmem_map`
 
 - **Symptom:** mesh-rendered geometry (walls, stairs, railings, bulkheads, panels) intermittently disappears, flickers frame to frame, or renders without textures, even with a stationary camera and zero `[RED]` lines, across M3/M4/M6 Macs and M4 iPad Pro (`DM_NVN_SKIP_MESH=1` hides the affected surfaces; barriers, uniform/SB snapshots, encode thread, and memory-pressure toggles do not stop it).

@@ -1552,8 +1552,11 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
 
 class InterfaceCheck(unittest.TestCase):
     def test_each_tree_uses_its_own_pso_offline_and_imports(self):   # baseline and candidate trees each run pso_offline in their own process (PR #3190 / #3176: new dmsh_abi constant)
-        import sys
-        with tempfile.TemporaryDirectory() as d:
+        # Discovery can run the app packer's pso_offline tests first. Start with
+        # these names absent and restore any previous imports after this check.
+        modules = ('pso_offline', 'dmsh_abi', 'lazy_helper')
+        with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules):
+            for name in modules: sys.modules.pop(name, None)
             root = Path(d)
             out = root / 'out'; lib = out / 'b-testchain'; lib.mkdir(parents=True)
             vs, ps = '0' * 16, '1' * 16
@@ -1603,7 +1606,7 @@ class InterfaceCheck(unittest.TestCase):
                 self.assertEqual(res['cand']['not_in_archive'], 0)
                 self.assertEqual(res['cand']['bad'], [{'vs': vs, 'entry': 'main0', 'ps': ps, 'missing': ['locn1'], 'type': ['locn2 float4/int4']}])
             self.assertEqual(sys.path, path0)
-            for modname in ('pso_offline', 'dmsh_abi', 'lazy_helper'):
+            for modname in modules:
                 self.assertNotIn(modname, sys.modules)
 
 

@@ -26,6 +26,11 @@ static int map_req1(pool_t *virt, pool_t *phys, uint64_t voff, uint64_t poff, ui
     map_req r = {.phys = (NVNmemoryPool *)phys, .poff = (int64_t)poff, .voff = (int64_t)voff, .size = size};
     return h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)virt, 1, (const NVNmappingRequest *)&r);
 }
+// These cases test filtering of admitted ranges. GetBufferAddress alone
+// registers only a candidate when pruning is enabled.
+static void admit_pool(pool_t *p) {
+    if (nvn_gmem_prune_on()) mtl_pool_addressed(p->mem, p->size);
+}
 static int in_table(uint64_t addr) {
     id<MTLBuffer> t = gmem_map();
     const uint8_t *e = (const uint8_t *)t.contents;
@@ -210,6 +215,7 @@ int main(void) { @autoreleasepool {
               map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG) &&
               map_req1(&virt, &p2, 2 * SEG, 0, SEG) && map_req1(&virt, &p3, 3 * SEG, 0, SEG));
 
+        admit_pool(&virt);
         // Full-segment (4 MiB = 1024x1024 RGBA8) block-linear texture in seg0 BEFORE gmem_map: seg0 never wired!
         // Partial-segment (1 MiB = 512x512 RGBA8) block-linear texture in seg3 BEFORE gmem_map: seg3 MUST stay admitted (#4035)!
         NVNtextureBuilder tb, tb_part; NVNtexture t0, t1, t2, t3, t1_part;
@@ -301,6 +307,10 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, 0, 0, &tb); os_unfair_lock_unlock(&g_rmu); finish();
         os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
         CHECK("budget test texture uploaded", [tex_get(tx.serial) isKindOfClass:[NvPkg class]]);
+        // A sweep must retain the only copy. Restore the guest pages after
+        // each upload so the idle Metal copy is eligible for eviction.
+        nvn_mtl_punch_drain();
+        dm_guest_read_prepare(mem, pool.size);
 
         // At 76% working set, idle 40s texture is evicted by pkg_sweep without any OS pressure event
         uint64_t real_ws = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
@@ -318,6 +328,8 @@ int main(void) { @autoreleasepool {
         ((uint32_t *)g_seen_buf.contents)[501 / 32] |= 1u << (501 % 32);
         mtl_sub_begin(); os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, 0, 0, &tb); os_unfair_lock_unlock(&g_rmu); finish();
         os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+        nvn_mtl_punch_drain();
+        dm_guest_read_prepare(mem, pool.size);
         g_tu_now += 100;   // 10 s later (>= 5 s critical cutoff, < 30 s normal cutoff)
         g_treg[501].used = g_tu_now - 100; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = g_tu_now - 100; }
         defer_drain(); res_commit();
@@ -496,6 +508,7 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&rt1); h_nvnTextureFinalize(&rt_other);
         // Late REACH_SPAN reclaim: wire seg1 via gmem_map first, then create a REACH_SPAN covering seg0..seg2 and verify interior seg1 is reclaimed
         CHECK("remap seg0 and seg2 for late REACH_SPAN reclaim", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, 2 * SEG, 0, SEG));
+        admit_pool(&virt);
         CHECK("gmem_map wires seg1 first", in_table(va + SEG + 4096));
         os_unfair_lock_lock(&g_mu);
         int i1_pre = pool_peek(va + SEG);
@@ -530,6 +543,7 @@ int main(void) { @autoreleasepool {
         uint64_t va = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
         CHECK("map seg0..1 for vbuf_gen/vtex_del test", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG));
         // Build gmem_map once so both segments are admitted (gmem_skip == 0)
+        admit_pool(&virt);
         id<MTLBuffer> gm0 = gmem_map();
         uint64_t pgen0 = atomic_load(&g_pool_gen);
 
@@ -689,6 +703,7 @@ int main(void) { @autoreleasepool {
         uint64_t va_full = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_full);
         uint64_t va_part = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_part);
         uint64_t va_late = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_late);
+        admit_pool(&p_full); admit_pool(&p_part); admit_pool(&p_late);
 
         NVNtextureBuilder tb; NVNtexture t_full, t_part, t_late;
         h_nvnTextureBuilderSetDefaults(&tb);
@@ -722,7 +737,8 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&t_full);
         CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
 
-        // Adding an NVNbuffer in p_late immediately re-admits p_late via a one-shot pool touch without entering g_vbuf (issue #4217)
+        // The pool is already admitted. Even with pruning there is no future
+        // candidate promotion to wake it up before a raw GPU read (issue #4217).
         uint64_t vbuf_gen0 = atomic_load(&g_vbuf_gen);
         size_t vbuf_n0 = atomic_load(&g_vbuf_n);
         NVNbuffer b_late, b_late2; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};

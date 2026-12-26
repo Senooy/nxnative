@@ -39,6 +39,8 @@ Played on the Mac on 2026-12-12 (an M2 Pro, 32 GB, macOS 27.2.1; host `bab0ce3da
 
 ## Shaders
 
+- **Open, guest shading rate.** In Market the game calls `nvnCommandBufferBindShadingRateImage` three times per frame. One bind names a 120×68 `R8UI` texture, the other two clear it. A separate trace matched all 2,322 non-null arguments to initialized textures. The host still ignores these binds. Its optional foveated Metal rate map uses its own rates, independent of the game's image and palettes.
+
 - About 42,850 in `shader_map.tsv`, including 500 mesh and 20 task shaders in the BNSH programs ([Task and mesh shaders in BNSH](../../../docs/reference/shaders.md#task-and-mesh-shaders-in-bnsh-and-indirect-mesh-draws)), and the movie library's in an NDVE pack ([`nn::ndve`](../../../docs/reference/shaders.md#nnndves-movie-enhancement-file)).
 - The runs here used a partial Mac library of the keys the playtests asked for, listed in [`shader_seen.tsv`](shader_seen.tsv) (7,276; building them took about 10 minutes when most came from the previous chain's libraries).
 - Current: [`RED.F32.FTZ.RN`](../../../docs/reference/shaders.md#float-atomics-in-storage-memory) translates. The build's `Attribute offset 0x5C is not valid` (about 2,300 shaders) is a vertex shader's write to an output the translator drops, probably a shading rate, as `nvnCommandBufferBindShadingRateImage` and its family are no-ops: everything shades at full rate, which is right to look at and costs GPU time. Not verified against the hardware.
@@ -420,6 +422,7 @@ Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 
 
 ## Found on this game
 
+- [First buffer in an admitted texture-only pool](../../../docs/reference/memory.md#first-ordinary-buffer-in-an-admitted-texture-only-pool-stays-out-of-gmem_map) (synthetic test only)
 - [Parallel counter lookups and direct draw ranges](../../../docs/reference/frame-rate.md#replay-waits-on-scattered-counter-records-in-long-draw-lists)
 - [Readback and purge lifetimes](../../../docs/reference/memory.md#reclaimed-texture-storage-outlives-its-last-texture-object), [sequential writes and shared edges](../../../docs/reference/memory.md#sequential-writes-and-repeated-writes-beside-uploaded-textures) and [upload buffer reuse](../../../docs/reference/memory.md#completed-uploads-keep-adding-buffers-to-metal-residency).
 - [Submission graph construction and pending heap stores](../../../docs/reference/frame-rate.md#submission-graph-construction-and-pending-heap-stores)
