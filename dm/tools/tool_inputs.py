@@ -30,9 +30,10 @@ def rewriter_tool_files(repo, extra_entries=()):   # transitive repo imports of 
 
 def shader_split_files(repo):
     files = python_tool_files(repo, 'dm/gfx/tools/shader_split.py', ('dm/gfx/tools', 'dm/tools', 'dm/games'))
-    # The import walker follows flat modules. EASF is a package; Yaz0 and LZHAM compile C/C++ sources on demand.
+    # The import walker follows flat modules. EASF is a package; the native readers compile C/C++ sources on demand.
     native_src = [
         repo / 'dm/gfx/tools/yaz0.c',
+        repo / 'dm/gfx/tools/shader_scan.c',
         repo / 'dm/gfx/tools/lzham_api.cpp',
         *sorted((repo / 'dm/third_party/lzham/include').glob('*.h')),
         *sorted((repo / 'dm/third_party/lzham/lzhamdecomp').glob('*.h')),

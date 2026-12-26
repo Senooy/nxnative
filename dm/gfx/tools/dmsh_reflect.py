@@ -534,17 +534,23 @@ def pool_arrays(src):
     src = src[:i] + structs + src[i:body.start(1)] + members + src[body.end(1):]
     for nm in (() if callable_pools else pools):   # callable parameters and members were rewritten together above
         out, pos = [], 0
-        for m in re.finditer(r'([\w.]+)\.%s\[' % re.escape(nm), src):
-            if m.start() < pos: continue
+        # Find the literal member first. Starting at [\w.]+ made the regex try
+        # every suffix of every identifier in the shader for each pool.
+        for m in re.finditer(r'\.%s\[' % re.escape(nm), src):
+            if m.start() <= pos: continue
+            start = m.start()
+            while start > pos and (in_word(src, start) or src[start - 1] == '.'): start -= 1
+            if start == m.start(): continue
             j = pool_index_end(src, m.end(), nm)
-            base = f'{m.group(1)}.{nm}'
+            base = src[start:m.end() - 1]
             index = f'min(uint({src[m.end():j - 1]}), {base}->n)'
             selected = f"dm_pool_mark({base}, {index})" if pools[nm][2] else index
             replacement = f'(&{base}->e[0])[{selected}]'
-            out.append(src[pos:m.start()] + replacement); pos = j
+            out.append(src[pos:start] + replacement); pos = j
         src = ''.join(out) + src[pos:]
         names = 3 if pools[nm][2] else 2   # each read names it twice, and once more in a mark; the member once (spvPool_<name> is one word)
-        left = len(re.findall(r'\b%s\b' % re.escape(nm), src)) - names * len(re.findall(r'\.%s->e\[0\]\)\[' % re.escape(nm), src)) - 1
+        mentions = sum(not in_word(src, m.start()) for m in re.finditer(re.escape(nm) + r'\b', src))
+        left = mentions - names * src.count(f'.{nm}->e[0])[') - 1
         if left: raise ValueError(f'{nm}: {left} uses of the pool array the rewrite does not cover')
     # Work from the last access backwards: a nested read's replacement is
     # already inside its caller's argument when the outer operation is wrapped.

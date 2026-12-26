@@ -429,6 +429,7 @@ Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 
 
 ## Found on this game
 
+- [Repeated searches during shader extraction and translation](../../../docs/reference/shaders.md#repeated-searches-during-shader-extraction-and-translation)
 - [First buffer in an admitted texture-only pool](../../../docs/reference/memory.md#first-ordinary-buffer-in-an-admitted-texture-only-pool-stays-out-of-gmem_map) (synthetic test only)
 - [Parallel counter lookups and direct draw ranges](../../../docs/reference/frame-rate.md#replay-waits-on-scattered-counter-records-in-long-draw-lists)
 - [Readback and purge lifetimes](../../../docs/reference/memory.md#reclaimed-texture-storage-outlives-its-last-texture-object), [sequential writes and shared edges](../../../docs/reference/memory.md#sequential-writes-and-repeated-writes-beside-uploaded-textures) and [upload buffer reuse](../../../docs/reference/memory.md#completed-uploads-keep-adding-buffers-to-metal-residency).

@@ -56,7 +56,7 @@ class ShaderCache(unittest.TestCase):
                        STAMP_BEFORE={'mac': None}, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, BUILD_RT=False, RT_KEYS=set())
         (root / 'out').mkdir()
         names = {'tool_fingerprint', 'shader_key', 'cache_path', 'cache_outputs', 'restore_cache', 'publish_cache', 'atomic_json', 'cache_meta_path',
-                 'vs_pad', 'partner_inputs', 'label_dir', 'stage_dir', 'output', 'commit', 'publish_library', 'owned_output', 'submit', 'results'}
+                 'vs_pad', 'partner_inputs', 'label_dir', 'stage_dir', 'output', 'commit', 'publish_library', 'owned_output', 'submit', 'results', 'worker_start'}
         tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
         self.tree = tree
         nodes: list[ast.stmt] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -67,6 +67,20 @@ class ShaderCache(unittest.TestCase):
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'same revision', '')):
             self.ns['TOOL_FP'] = self.ns['tool_fingerprint']().encode()
         return self.ns['shader_key']('key', 'shader', b'original shader')
+
+    def test_source_and_metal_workers_stage_outputs_through_the_parent(self):
+        source = types.SimpleNamespace()
+        metal = dmsh_mtlcache.Cache(self.ns['STORE'], {}, self.tmp.name)
+        served = mock.Mock()
+        self.ns.update(SERVED=served, dmsh_mtlcache=dmsh_mtlcache)
+        for target in (source, metal):
+            remote = served.worker.return_value = object()
+            self.ns.update(MTL=target, PROGRESS='parent')
+            self.ns['worker_start']()
+            self.assertIs(self.ns['STORE'], remote)
+            self.assertIsNone(self.ns['PROGRESS'])
+        self.assertFalse(hasattr(source, 'store'))
+        self.assertIs(metal.store, self.ns['STORE'])
 
     def test_matching_shader_survives_a_chain_change(self):
         root = Path(self.tmp.name) / 'generations'

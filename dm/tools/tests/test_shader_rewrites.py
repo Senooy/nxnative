@@ -117,6 +117,19 @@ class GuardScans(unittest.TestCase):
 
 
 class AssignedOnce(unittest.TestCase):
+    def test_sample_definitions_keep_search_order_and_check_branch_writes(self):
+        src = ('float _1 = in.m_2.x; float _1 = in.m_3.x; float _2 = in.m_2.y;\n'
+               'float2 _3 = float2(_1, _2); float2 _3 = float2(_5, _6);\n'
+               'float _4 = in.m_2.w; float _5 = _2 / _4; float _6 = _1 / _4;')
+        defs = dmsh_fetch._Samples(src)
+        self.assertEqual(defs.coords['_3'], ('_1', '_2'))
+        first = defs.find('_1', r'in\.(m_\d+)\.x')
+        self.assertEqual(first and first[1], 'm_2')
+        self.assertIsNone(dmsh_fetch._proj(defs, '_6', 'x', {'m_2': 0}))
+        self.assertEqual(dmsh_fetch._proj(defs, '_5', 'y', {'m_2': 0}), 'm_2')
+        reassigned = dmsh_fetch._Samples(src + '\n_4 = _1;')
+        self.assertIsNone(dmsh_fetch._proj(reassigned, '_5', 'y', {'m_2': 0}))
+
     def test_a_name_assigned_once(self):
         self.assertTrue(dmsh_fetch._once('float _12 = 1.0;\n', '_12'))
 

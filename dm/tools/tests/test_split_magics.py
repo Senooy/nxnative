@@ -5,11 +5,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from dm.tools.tests.test_split_gzip import fz, ss
+from dm.tools.tests.test_split_yaz0 import compiler
 from dm.tools.tests.test_easf import compute
 import romfs_image
+import tool_inputs
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -20,6 +23,28 @@ def stage(original, word):
 
 
 class Magics(unittest.TestCase):
+    def test_generic_prefix_filter(self):
+        self.assertIn(REPO / 'dm/gfx/tools/shader_scan.c', tool_inputs.shader_split_files(REPO))
+        scan = ss.prefix_scan()
+        if not compiler(): self.skipTest('no native compiler')
+        self.assertIsNotNone(scan)
+        # All three alignments of the sampled pair, including a signature
+        # exactly at EOF, a truncated prefix and a false positive past byte 4.
+        with patch.object(ss, '_PREFIX_SCAN', scan):
+            for n in ss.GENERIC_NEEDLES:
+                for pos in range(6):
+                    for end in range(len(n) + 1):
+                        data = bytes(1024 + pos) + n[:end]
+                        self.assertEqual(ss.has_generic_needle(data), any(m in data for m in ss.GENERIC_NEEDLES))
+                        self.assertEqual(bool(scan(data)), any(m[:4] in data for m in ss.GENERIC_NEEDLES))
+                for length in range(5): self.assertEqual(bool(scan(n[:length])), length == 4)
+
+    def test_generic_search_without_native_library(self):
+        with patch.object(ss, '_PREFIX_SCAN', None):
+            for n in ss.GENERIC_NEEDLES:
+                self.assertTrue(ss.has_generic_needle(bytes(4096) + n))
+            self.assertFalse(ss.has_generic_needle(bytes(4096)))
+
     def test_reads_eight_bytes_in_path_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / name for name in ('b', 'a', 'c')]

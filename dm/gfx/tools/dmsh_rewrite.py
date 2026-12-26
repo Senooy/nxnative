@@ -1560,25 +1560,16 @@ def _is_dead_output_stmt(s):
     return bool(m and _pure_out_rhs(m.group(1)))
 
 
-def _ssa_writes_and_addr(masked_body):
+def _discard_predicates(masked_body, full_msl):
+    """Immutable boolean temporaries and pure scalar definitions for matching
+    recomputed predicates. Both checks need the same writes and escapes."""
+    if re.search(r'\bthread\s+bool\s*[&*]', full_msl): return set(), {}
+    decls = set(re.findall(r'\bbool\s+(_\d+)\s*=', masked_body))
+    if not decls: return set(), {}
     writes = collections.Counter(re.findall(r'\b(_\d+)\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)', masked_body))
     addr = set(re.findall(r'(?<![&\w])&\s*(_\d+)\b', masked_body))
-    return writes, addr
-
-
-def _immutable_bools(masked_body, full_msl):
-    """Set of `_N` boolean temporaries in main0's body declared with an initializer, assigned exactly once, and never aliased by address or mutable reference."""
-    if re.search(r'\bthread\s+bool\s*[&*]', full_msl): return set()
-    decls = set(re.findall(r'\bbool\s+(_\d+)\s*=', masked_body))
-    if not decls: return set()
-    writes, addr = _ssa_writes_and_addr(masked_body)
-    return {v for v in decls if writes[v] == 1 and v not in addr}
-
-
-def _ssa_pure_defs(masked_body, full_msl):
-    """Map of single-assignment pure scalar temporaries `_N` → RHS expression, for matching recomputed SSA predicates (e.g. `if (a && !b)` vs `if (!b) { if (a') ... }`)."""
-    if re.search(r'\bthread\s+(?:bool|float|int|uint|half|short|ushort)\s*[&*]', full_msl): return {}
-    writes, addr = _ssa_writes_and_addr(masked_body)
+    immut = {v for v in decls if writes[v] == 1 and v not in addr}
+    if not immut or re.search(r'\bthread\s+(?:float|int|uint|half|short|ushort)\s*[&*]', full_msl): return immut, {}
     defs = {}
     for m in _PURE_SCALAR_DECL.finditer(masked_body):
         v, rhs = m.group(1), m.group(2).strip()
@@ -1587,7 +1578,7 @@ def _ssa_pure_defs(masked_body, full_msl):
         if not all(c.group(1) in _PURE_EXPR_CALLS for c in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', rhs)): continue
         if not all(writes[r] == 1 and r not in addr for r in re.findall(r'\b(_\d+)\b', rhs)): continue
         defs[v] = rhs
-    return defs
+    return immut, defs
 
 
 def _canon_expr(expr, defs, depth=0):
@@ -1627,8 +1618,7 @@ def _prev_nonempty_line(m_lines, idx):
 def _discard_outputs(body, full_msl):   # main0's body (with outer braces) → (rewritten body, count of cleaned returns)
     masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
     if re.search(r'\bgoto\b', masked): return body, 0
-    immut = _immutable_bools(masked, full_msl)
-    defs = _ssa_pure_defs(masked, full_msl)
+    immut, defs = _discard_predicates(masked, full_msl)
     raw_lines = body.splitlines(True)
     m_lines = masked.splitlines()
     # Each scope frame: [killed_all, killed_conds, killed_conj_sets, active_conjs, blk_indent, stmt_floor]
@@ -1894,21 +1884,22 @@ def _discard_unify(body, full_msl, ret_kind='main0_out', main_start=0):
     `bool dm_disc` accumulation and structured exit branch(es), deferring discarded early returns past subsequent
     implicit-LOD samples and derivatives in each safe top-level segment. Returns (rewritten_body, unified_discards)."""
     masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
-    if re.search(r'\bgoto\b|\bdm_disc\b', masked): return body, 0
+    # Every qualifying segment needs a discarded early return, nested at
+    # least one level below the top-level if (_match_discarded_return_block).
+    ret_stmt = 'return;' if ret_kind == 'void' else 'return out;'
+    if '        ' + ret_stmt not in masked or re.search(r'\bgoto\b|\bdm_disc\b', masked): return body, 0
     raw_lines = body.splitlines(True)
     m_lines = masked.splitlines()
     n = len(m_lines)
     stmts, open_brace, close_brace = _top_level_stmts(m_lines)
     if stmts is None: return body, 0
     is_void = ret_kind == 'void'
-    ret_stmt = 'return;' if is_void else 'return out;'
     if is_void:
         decl_after = open_brace
     else:
         decl_after = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
         if decl_after is None: return body, 0
-    immut = _immutable_bools(masked, full_msl)
-    defs = _ssa_pure_defs(masked, full_msl)
+    immut, defs = _discard_predicates(masked, full_msl)
     conv_helpers = _convergent_helpers(full_msl, main_start)
 
     # Identify final top-level return (and optional preceding dm_blend0) for end-of-function exit placement

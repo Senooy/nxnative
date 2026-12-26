@@ -184,7 +184,9 @@ def apply(msl, enable: 'set[int] | frozenset[int]' = ALL, gate='fc'):
     """enable: KosmicKrisp numbers (3: spvSubgroupBallot calls; 9: loop breaks in subgroup functions). gate: 'fc' (KK3 behind DMSH_MWA_FC, default off) or 'static' (always on).
     Returns (msl, stats {n: rewrites}). Vertex functions are skipped (dmsh_build rewrites their subgroups to one lane via spv_single_lane)."""
     stats = {n: 0 for n in enable}
-    if MARK in msl or not enable or _VERTEX_RE.search(msl) or not _SUBGROUP.search(msl): return msl, stats
+    if MARK in msl or not enable: return msl, stats
+    if not any(s in msl for s in ('simd_', 'quad_', 'spvSubgroup', 'dm_mwa_ballot')): return msl, stats
+    if _VERTEX_RE.search(msl) or not _SUBGROUP.search(msl): return msl, stats
     lines = msl.split('\n')
     fns = functions(msl)
     names = [f[3] for f in fns if not _helper(f[3])]

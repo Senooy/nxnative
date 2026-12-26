@@ -5913,9 +5913,10 @@ COMMON, TREES = None, {}   # Unity common strings and borrowed type trees (given
 ZDICTS, _ZD = {}, {}       # zstd dictionaries by ID (given when the pool starts) and their digested form in this process
 TARGET_NVN2: bool | None = None   # whether the target program's SDK is Switch 2 (True = Ounce/NVN2, False = NX/NVN1, None = unknown)
 
-def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2: bool | None = None):
-    global COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2
+def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2: bool | None = None, scan_ok=False):
+    global COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2, _PREFIX_SCAN
     COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2 = common, trees, zdicts, yaz0_ok, target_nvn2
+    _PREFIX_SCAN = prefix_scan() if scan_ok else None
     descriptors = ExitStack()
     descriptors.enter_context(reuse_descriptors(roots))
     Finalize(None, descriptors.close, exitpriority=0)   # also runs when a forked worker exits
@@ -7597,6 +7598,31 @@ GENERIC_READ_MAX = 16 << 20   # scan_file_in's generic path maps a larger raw fi
 SCAN_CHUNK = 16 << 20
 GENERIC_NEEDLES = (b'BNSH\0\0\0\0', b'BAHS', GLSLC_MAGIC, MGFX, NEEDLE, SUMO_NX, NVNSH, NSGZ)   # the signatures scan_file_in looks for anywhere in a file
 GENERIC_EMBEDDED = (SLCT_MAGIC, NSGZ, b'BNSH\0\0\0\0', NEEDLE, SUMO_NX, NVNSH, GLSLC_MAGIC)
+_PREFIX_SCAN = None
+
+
+@functools.cache
+def prefix_scan():
+    """Reject files with no four-byte signature prefix in one pass. The Python search below remains the authority on hits."""
+    import native_c
+    if any(len(n) < 4 for n in GENERIC_NEEDLES): return None
+    lib = native_c.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shader_scan.c'))
+    if lib is None: return None
+    scan = getattr(lib, 'dm_shader_prefix', None)
+    if scan is None: return None
+    scan.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t)
+    scan.restype = ctypes.c_int
+    pairs = bytearray(65536)
+    for n in GENERIC_NEEDLES:
+        for j in range(3): pairs[(n[j] << 8) | n[j + 1]] |= 1 << j
+    table = bytes(pairs)
+    prefixes = b''.join(n[:4] for n in GENERIC_NEEDLES)
+    return lambda data: scan(data, len(data), table, prefixes, len(prefixes) // 4)
+
+
+def has_generic_needle(data):
+    if _PREFIX_SCAN and len(data) >= 1024 and not _PREFIX_SCAN(data): return False
+    return any(n in data for n in GENERIC_NEEDLES)
 
 
 class GenericHits:
@@ -7679,7 +7705,7 @@ def scan_file_in(args):
             if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14: d = xnb_decompress(d)
             found = mgfx_shaders(d, '/' + rel)
             return rel, uniq_keys(found), var_pairs(found), {}
-    with open(path, 'rb') as f:
+    with open(path, 'rb', buffering=16) as f:   # usually only this header; keeps full reads for archive readers without prefetching 8 KB
         head = f.read(16)
         if head[:5] == b'2KPR\x01' and ext.lower() == '.rpkg':
             import rpkg
@@ -8093,7 +8119,7 @@ def scan_file_in(args):
             assert f is not None
             hits = scan_generic_hits(f)
             if hits is None: return rel, {}, set(), {}
-        elif not any(n in d for n in GENERIC_NEEDLES): return rel, {}, set(), {}
+        elif not has_generic_needle(d): return rel, {}, set(), {}
         if hits is None: scan_blob(d, '/' + rel, found)
         else: scan_blob(d, '/' + rel, found, hits=hits)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
@@ -9051,7 +9077,8 @@ def main():
     J = int(os.environ.get('J', '8'))
     roots = romfs_v + dlc_v + sib_roms
     yaz0_ok = _YAZ0_NATIVE and yaz0_native() is not None   # compile yaz0.c once before spawning workers so a cold cache does not run J parallel builds or repeat failure warnings
-    with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex:
+    scan_ok = prefix_scan() is not None
+    with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2, scan_ok)) as ex:
         paths = list(dict.fromkeys(p for p, _ in files))
         batches = (paths[i:i + 2048] for i in range(0, len(paths), 2048))
         heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
@@ -9069,7 +9096,7 @@ def main():
         # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
         import unityfs
         for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex: again = list(ex.map(scan_file, defer))
+        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2, scan_ok)) as ex: again = list(ex.map(scan_file, defer))
         for rel, uniq, pr, extra in again:
             if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
         results += again

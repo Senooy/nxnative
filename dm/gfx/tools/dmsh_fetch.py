@@ -27,31 +27,54 @@ def _once(msl, name):   # name is assigned exactly once in the source (its decla
         i = msl.find(text, i + len(text))
     return n == 1
 
-def _proj(msl, var, comp, locn):
+class _Samples:
+    """Positions just after 'float _N = ' in this body. Match RHSs at those
+    positions instead of compiling a new regex and rescanning for each use.
+    Keep all declarations, in order, and check reassignments only on a hit."""
+    def __init__(self, text):
+        self.text, self.single = text, {}
+        self.starts = collections.defaultdict(list)
+        for m in re.finditer(r'float (_\d+) = ', text):
+            self.starts[m[1]].append(m.end())
+        self.coords = {}
+        for m in re.finditer(r'float2 (_\d+) = float2\((_\d+), (_\d+)\);', text):
+            self.coords.setdefault(m[1], (m[2], m[3]))
+
+    def find(self, name, rhs, single=False):
+        pattern = re.compile(rhs + ';')
+        for start in self.starts.get(name, ()):
+            m = pattern.match(self.text, start)
+            if not m: continue
+            if single:
+                if name not in self.single: self.single[name] = _once(self.text, name)
+                if not self.single[name]: return None
+            return m
+        return None
+
+
+def _proj(samples, var, comp, locn):
     """var = in.m_X.<comp> / in.m_X.w, written as a product with 1.0 / w or as a quotient (each name assigned once) → m_X, or None"""
     def src(n, c):   # float n = in.m_X.c; → m_X
-        m = re.search(r'float %s = in\.(m_\d+)\.%s;' % (re.escape(n), c), msl)
-        return m.group(1) if m and _once(msl, n) and m.group(1) in locn else None
-    if not _once(msl, var): return None
-    m = re.search(r'float %s = (_\d+) \* (_\d+);' % re.escape(var), msl)
+        m = samples.find(n, r'in\.(m_\d+)\.%s' % c, single=True)
+        return m.group(1) if m and m.group(1) in locn else None
+    m = samples.find(var, r'(_\d+) \* (_\d+)', single=True)
     if m:
         for x, r in ((m.group(1), m.group(2)), (m.group(2), m.group(1))):
-            d = re.search(r'float %s = 1\.0 / (_\d+);' % re.escape(r), msl)
-            if d and _once(msl, r) and src(x, comp) and src(x, comp) == src(d.group(1), 'w'): return src(x, comp)
+            d = samples.find(r, r'1\.0 / (_\d+)', single=True)
+            if d and (v := src(x, comp)) and v == src(d.group(1), 'w'): return v
         return None
-    m = re.search(r'float %s = (_\d+) / (_\d+);' % re.escape(var), msl)
+    m = samples.find(var, r'(_\d+) / (_\d+)', single=True)
     return src(m.group(1), comp) if m and src(m.group(1), comp) == src(m.group(2), 'w') else None
 
 _UNI = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw])')
 
 _SCALE = '(*spvDescriptorSet0.support_buffer)._m5[0].x'   # the support buffer's render scale (Ryujinx's layout), which the host fills with 1 (nvn_mtl.m support buffer)
 
-def _frag_pos(msl, var, comp):
+def _frag_pos(samples, var, comp):
     """var = gl_FragCoord.<comp> [/ render scale] * U (either order), U a fragment uniform component, each name assigned once → [uniform slot, vector, component] (fp_cN is slot N − 3,
     as dmsh_reflect.py raster_facts reads vp_cN), or None"""
     def one(n, pat):
-        m = re.search(r'float %s = %s;' % (re.escape(n), pat), msl)
-        return m if m and _once(msl, n) else None
+        return samples.find(n, pat, single=True)
     def pixel(n):   # n = gl_FragCoord.<comp>, or that over the render scale
         if one(n, r'gl_FragCoord\.%s' % comp): return True
         q = one(n, r'(_\d+) / (_\d+)')
@@ -256,24 +279,29 @@ def fold(msl, bindings, om_only_ok=False):
     # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction
     pat = re.compile(r'(dm_bs\()?spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+)Smplr, select\((_\d+), float2\(0\.0\), isnan\(\4\)\)\)'
                      r'(?(1), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.\2, spvDescriptorSet0\.\3Smplr%s, select\(\4, float2\(0\.0\), isnan\(\4\)\)\))' % (abi.BORDER_MEMBER, abi.BORDER_TWIN))
-    screen_uv = _screen_uv_vars(text)
+    screen_uv = samples = None
     raw = []   # (match, tex_reg, how, prio, share_key); prio 0 = proven proj/frag_pos, 1 = heuristic tiled, 2 = plain varying_locn under the 32-call cap
     for m in pat.finditer(text):
         member, var = m.group(2), m.group(4)
         if member not in tex or member != m.group(3) or member not in reg: continue
-        d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
-        a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
+        if samples is None: samples = _Samples(text)
+        d = samples.coords.get(var)
+        a = d and samples.find(d[0], r'in\.(m_\d+)\.x')
+        b = d and samples.find(d[1], r'in\.(m_\d+)\.y')
         if a and b and a.group(1) == b.group(1) and a.group(1) in locn:
             how, prio, sk = {'varying_locn': locn[a.group(1)]}, 2, ('uv', locn[a.group(1)])
         else:
-            pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
-            fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
+            pa, pb = (_proj(samples, d[0], 'x', locn), _proj(samples, d[1], 'y', locn)) if d else (None, None)
+            fx, fy = (_frag_pos(samples, d[0], 'x'), _frag_pos(samples, d[1], 'y')) if d else (None, None)
             if pa and pa == pb: how, prio, sk = {'varying_locn': locn[pa], 'proj': 1}, 0, ('proj', locn[pa])
             elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, [fx, fy])))
             # Screen-derived UV that the static proof cannot follow (emulated round-toward-zero products, viewport offsets, arbitrary gl_FragCoord or projective math),
             # or a shader explicitly listed in bf_want.tsv: read from the tile only after an ORDER_FRAGMENTS_TILED barrier (nvn_mtl.m fb_tile_plan)
-            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 1, ('tiled',)
-            else: continue
+            else:
+                if not om_only_ok:
+                    if screen_uv is None: screen_uv = _screen_uv_vars(text)
+                    if var not in screen_uv: continue
+                how, prio, sk = {'tiled': 1}, 1, ('tiled',)
         raw.append((m, reg[member], how, prio, sk))
     # Assign up to 32 function constants, prioritizing proven proj/frag_pos over heuristic tiled over plain varying_locn; every site of one (tex_reg, share_key) shares one call
     calls, slot_fc = [], {}

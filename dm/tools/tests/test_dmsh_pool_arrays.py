@@ -35,6 +35,15 @@ fragment main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[b
 
 
 class PoolArrays(unittest.TestCase):
+    def test_pool_member_keeps_its_qualifier_and_word_boundaries(self):
+        src = MSL.replace('spvDescriptorSet0.', 'wrapper.inner.spvDescriptorSet0.')
+        src += 'uint other_fp_t2d_cb0_40000000, fp_t2d_cb0_40000000_extra;\n'
+        out = NS['pool_arrays'](src)
+        name = 'wrapper.inner.spvDescriptorSet0.fp_t2d_cb0_40000000'
+        self.assertIn(f'(&{name}->e[0])[dm_pool_mark({name}, min(uint(int(_9[2u])), {name}->n))]', out)
+        with self.assertRaisesRegex(ValueError, 'uses of the pool array'):
+            NS['pool_arrays'](src + 'use(fp_t2d_cb0_40000000);\n')
+
     def test_device_array_accessor_allows_an_optional_early_entry(self):
         accessor = '''template<typename T, size_t Num>
 struct spvUnsafeArray
