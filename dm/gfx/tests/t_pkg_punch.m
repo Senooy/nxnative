@@ -35,6 +35,8 @@ int dm_guest_reclaim_rw(uintptr_t lo, size_t len) {
     if (!len) return 0;
     size_t pg = (size_t)getpagesize();
     if ((lo & (pg - 1)) || (len & (pg - 1))) return -1;
+    // A surviving device share protects the entire shorter pool in the alias test.
+    if (nvn_dirty_tracked((const void *)lo, len)) return 0;
     return madvise((void *)lo, len, MADV_FREE_REUSABLE) == 0 ? 0 : -1;
 }
 
@@ -47,6 +49,8 @@ int dm_guest_file_backing(uintptr_t addr, int *fd_out, off_t *off_out) {
 
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+// Failed fixture setup leaves no usable texture or expected byte array.
+#define REQUIRE(c, label) do { int ok_ = !!(c); CHECK(ok_, label); if (!ok_) return; } while (0)
 #define P(name) ((NVNT_##name)proc(#name))
 #ifndef NVN_TRUE
 #define NVN_TRUE 1
@@ -173,6 +177,7 @@ static void test_pkg_residency_invariants(void) {
     // 1a. Full 16 KiB aligned entry -> full interior punchable
     nvn_pkg_res_t *r1 = nvn_pkg_res_register(base, 4 * pg, 1, (__bridge CFTypeRef)t1, &meta, 0);
     CHECK(r1 != NULL, "r1 registers");
+    if (!r1) return;
     CHECK(r1->punch_lo == base && r1->punch_hi == base + 4 * pg, "r1 has full aligned punch range");
     uint32_t st1 = atomic_load(&r1->state);
     CHECK(st1 == (PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT), "r1 starts GUEST_RESIDENT | GPU_RESIDENT");
@@ -182,6 +187,12 @@ static void test_pkg_residency_invariants(void) {
     CHECK(r_sub != NULL && (atomic_load(&r_sub->state) & PKG_RES_PERMANENT) != 0,
           "sub-page entry marked PKG_RES_PERMANENT");
     nvn_pkg_res_unregister(r_sub);
+
+    nvn_pkg_res_t *outer = nvn_pkg_res_register(base + 20 * pg, 4 * pg, 1, (__bridge CFTypeRef)t1, &meta, 0);
+    nvn_pkg_res_t *slice = nvn_pkg_res_register(base + 21 * pg + 128, 512, 1, (__bridge CFTypeRef)t2, &meta, 0);
+    CHECK(!nvn_pkg_res_try_begin_punch(outer), "sub-page alias prevents a punch of its containing page");
+    nvn_pkg_res_unregister(slice);
+    nvn_pkg_res_unregister(outer);
 
     // 1c. Register overlapping entry sharing the last 16 KiB page of r1
     nvn_pkg_res_t *r2 = nvn_pkg_res_register(base + 3 * pg, 4 * pg, 1, (__bridge CFTypeRef)t2, &meta, 0);
@@ -307,6 +318,7 @@ static int fixture_init(tex_fixture_t *f, int fmt, uint32_t w, uint32_t h, uint3
     const tex_t *tx = (const tex_t *)&f->tex;
     f->tex_mem = tx->mem;
     f->tex_sz = (size_t)tx->L.size;
+    if (!f->tex_mem || !f->tex_sz) return -1;
     f->golden = calloc(1, f->tex_sz);
     if (!f->golden) return -1;
 
@@ -321,7 +333,9 @@ static int fixture_init(tex_fixture_t *f, int fmt, uint32_t w, uint32_t h, uint3
                 uint32_t lw = (w >> lvl) ? (w >> lvl) : 1u;
                 uint32_t lh = (h >> lvl) ? (h >> lvl) : 1u;
                 size_t lin_sz = (size_t)slices * rows * row_bytes;
-                uint8_t *lin = calloc(1, lin_sz ? lin_sz : 16);
+                if (!lin_sz) return -1;
+                uint8_t *lin = calloc(1, lin_sz);
+                if (!lin) return -1;
                 fill_format_linear(fmt, lin, (size_t)rows * row_bytes, rows, row_bytes, lw, lh, seed + lvl * 131u);
                 nvn_swizzle(&tx->d, lvl, 0, lin, row_bytes, (uint8_t *)f->tex_mem);
                 free(lin);
@@ -347,6 +361,87 @@ static void fixture_destroy(tex_fixture_t *f) {
     if (f->pool_mem && f->pool_mem != MAP_FAILED) munmap(f->pool_mem, f->pool_sz);
 }
 
+// Two adjacent textures must produce two protection calls when adaptive
+// tracking is disabled. Neither mode may extend across the hole at page 2.
+static void test_poll_protect(void) {
+    size_t pg = (size_t)getpagesize();
+    void *m = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(m != MAP_FAILED, "CPU texture poll storage");
+    if (m == MAP_FAILED) return;
+    nvn_dirty_add_range(m, 4 * pg);
+    uintptr_t base = (uintptr_t)m;
+    ft_poll_hit hit[] = {{.plo = base, .phi = base + pg}, {.plo = base + pg, .phi = base + 2 * pg},
+                         {.plo = base + 3 * pg, .phi = base + 4 * pg}};
+    uint64_t calls, pages, ns, before, watched;
+    nvn_dirty_mp_stats(&before, &watched, &ns);
+    ft_poll_protect(hit, 3);
+    nvn_dirty_mp_stats(&calls, &pages, &ns);
+    CHECK(calls - before == (nvn_dirty_adaptive() ? 2 : 3), "poll merges neighbours only in adaptive mode");
+    CHECK(pages - watched == 3, "poll does not protect an unwatched gap");
+    nvn_dirty_remove_range(m);
+    munmap(m, 4 * pg);
+}
+
+static void test_storage_lifetime(void) {
+    size_t pg = (size_t)getpagesize();
+    tex_fixture_t f;
+    REQUIRE(!fixture_init(&f, NVN_FORMAT_RGBA_ASTC_4x4, 512, 512, 1, 0, 0x32134abcu), "ASTC lifetime fixture");
+    nvn_mtl_punch_drain();
+    NvPkg *pk = tex_get(((tex_t *)&f.tex)->serial);
+    REQUIRE(pk && pk->pkg_res && (atomic_load(&pk->pkg_res->state) & PKG_RES_GUEST_PUNCHED), "ASTC pages reclaimed");
+    // Drop exactly the registration a retiring NvPkg relinquishes. The pool
+    // remains live, and a later copy must see the encoded blocks, including
+    // untouched bytes in the page of a partial store.
+    nvn_pkg_res_unregister(pk->pkg_res);
+    pk->pkg_res = NULL;
+    // The second pool shares the exact base and one reclaimed texture
+    // page. Re-protection must expose the original bytes, never zero fill.
+    NVNmemoryPoolBuilder pb;
+    NVNmemoryPool small;
+    P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    P(nvnMemoryPoolBuilderSetDevice)(&pb, &g_nvn_dev);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, f.pool_mem, 2 * pg);
+    uint64_t gen = nvn_dirty_pool_generation(&f.pool, f.pool_mem, f.pool_sz);
+    uint64_t punched = nvn_dirty_punched_pages();
+    CHECK(gen && punched > 1, "original pool has a unique registration and multiple punched pages");
+    CHECK(P(nvnMemoryPoolInitialize)(&small, &pb), "same-base short pool initializes");
+    uint64_t small_gen = nvn_dirty_pool_generation(&small, f.pool_mem, 2 * pg);
+    CHECK(small_gen && small_gen != gen, "same-base registrations are distinct");
+    CHECK(!nvn_dirty_remove_pool(&small, f.pool_mem, f.pool_sz), "wrong extent cannot remove either registration");
+    nvn_dirty_protect(f.tex_mem, pg);
+    CHECK(nvn_dirty_punched_pages() == punched - 1 && !memcmp(f.tex_mem, f.golden, pg),
+          "PROT_READ on the alias restores the shared page exactly once");
+    P(nvnMemoryPoolFinalize)(&small);
+    CHECK(nvn_dirty_pool_generation(&f.pool, f.pool_mem, f.pool_sz) == gen &&
+          !nvn_dirty_pool_generation(&small, f.pool_mem, 2 * pg) && nvn_dirty_punched_pages() == punched - 1,
+          "finalizing the shorter pool retires just its own dirty registration");
+    os_unfair_lock_lock(&g_mu);
+    int tail = pool_held_base((uintptr_t)f.pool_mem + f.pool_sz - 1, 1);
+    os_unfair_lock_unlock(&g_mu);
+    CHECK(tail >= 0, "Metal still tracks the tail of the longer pool");
+    nvn_pkg_res_t *owner = nvn_pkg_res_find_and_retain((uintptr_t)f.tex_mem);
+    CHECK(owner && (atomic_load(&owner->state) & PKG_RES_GUEST_PUNCHED), "sibling pool retirement preserves the original readback source");
+    nvn_pkg_res_release(owner);
+    ((volatile uint8_t *)f.tex_mem)[pg + 17] = 0x67;
+    f.golden[pg + 17] = 0x67;
+    dm_guest_read_prepare(f.tex_mem, f.tex_sz);
+    CHECK(!memcmp(f.tex_mem, f.golden, f.tex_sz), "retired ASTC storage is bit-exact through partial write and copy");
+    nvn_pkg_res_t *gone = nvn_pkg_res_find_and_retain((uintptr_t)f.tex_mem);
+    CHECK(!gone, "last restored page releases the retired registration");
+    nvn_pkg_res_release(gone);
+    fixture_destroy(&f);
+
+    REQUIRE(!fixture_init(&f, NVN_FORMAT_RGBA8, 256, 256, 1, 0, 0x8abc1u), "delayed punch fixture");
+    ((volatile uint8_t *)f.tex_mem)[pg + 19] ^= 0x3a;
+    f.golden[pg + 19] ^= 0x3a;
+    nvn_dirty_protect(f.tex_mem, f.tex_sz);
+    nvn_mtl_punch_drain();
+    CHECK(!nvn_dirty_punched_pages(), "re-arming after a CPU write does not authorize stale GPU readback");
+    CHECK(!memcmp(f.tex_mem, f.golden, f.tex_sz), "newer bytes survive a delayed punch");
+    fixture_destroy(&f);
+}
+
 // ---------- 3. Bit-exact nvn_swizzle roundtrip & negative controls ----------
 static void test_format_roundtrips_and_guards(void) {
     size_t pg = (size_t)getpagesize();
@@ -366,7 +461,7 @@ static void test_format_roundtrips_and_guards(void) {
     // Compressed BC7 with NVN_TEXTURE_FLAGS_IMAGE MUST still punch cleanly (shaders cannot write block-compressed)
     {
         tex_fixture_t fc;
-        CHECK(fixture_init(&fc, NVN_FORMAT_BPTC_UNORM, 512, 512, 1, NVN_TEXTURE_FLAGS_IMAGE, 0x66666666u) == 0,
+        REQUIRE(fixture_init(&fc, NVN_FORMAT_BPTC_UNORM, 512, 512, 1, NVN_TEXTURE_FLAGS_IMAGE, 0x66666666u) == 0,
               "BC7 + IMAGE fixture initializes");
         nvn_mtl_punch_drain();
         uintptr_t plo = ((uintptr_t)fc.tex_mem + pg - 1u) & ~(pg - 1u);
@@ -380,7 +475,7 @@ static void test_format_roundtrips_and_guards(void) {
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
         tex_fixture_t f;
-        CHECK(fixture_init(&f, cases[ci].fmt, cases[ci].w, cases[ci].h, cases[ci].levels, 0, cases[ci].seed) == 0,
+        REQUIRE(fixture_init(&f, cases[ci].fmt, cases[ci].w, cases[ci].h, cases[ci].levels, 0, cases[ci].seed) == 0,
               cases[ci].name);
         nvn_mtl_punch_drain();
 
@@ -555,7 +650,7 @@ static void test_fault_write_concurrency_and_syscall(void) {
     size_t pg = (size_t)getpagesize();
     tex_fixture_t f;
     @autoreleasepool {
-        CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 2048, 2048, 1, 0, 0xABCDEF01u) == 0, "16 MiB RGBA8 fixture initializes");
+        REQUIRE(fixture_init(&f, NVN_FORMAT_RGBA8, 2048, 2048, 1, 0, 0xABCDEF01u) == 0, "16 MiB RGBA8 fixture initializes");
     }
 
     uintptr_t plo = ((uintptr_t)f.tex_mem + pg - 1u) & ~(pg - 1u);
@@ -745,6 +840,7 @@ static void test_pkg_res_detach_on_finalize(void) {
     CHECK(P(nvnMemoryPoolInitialize)(&pool, &pb), "pool 1 initializes for detach test");
 
     uintptr_t tex_addr = (uintptr_t)mem + pg;
+    meta.pool_gen = nvn_dirty_pool_generation(&pool, mem, sz);
     nvn_pkg_res_t *old_res = nvn_pkg_res_register(tex_addr, (size_t)L.size, 1, (__bridge CFTypeRef)t1, &meta, 0);
     CHECK(old_res != NULL && !(atomic_load(&old_res->state) & PKG_RES_PERMANENT),
           "old_res registers punchable before pool finalize");
@@ -755,9 +851,13 @@ static void test_pkg_res_detach_on_finalize(void) {
           "nvnMemoryPoolFinalize detaches pkg_res from residency lookup table immediately");
 
     CHECK(P(nvnMemoryPoolInitialize)(&pool, &pb), "pool 2 initializes at recycled VA");
+    uint64_t old_gen = meta.pool_gen;
+    meta.pool_gen = nvn_dirty_pool_generation(&pool, mem, sz);
+    CHECK(old_gen && meta.pool_gen && meta.pool_gen != old_gen, "pool generation changes after exact VA and object reuse");
     nvn_pkg_res_t *new_res = nvn_pkg_res_register(tex_addr, (size_t)L.size, 2, (__bridge CFTypeRef)t2, &meta, 0);
     CHECK(new_res != NULL && !(atomic_load(&new_res->state) & PKG_RES_PERMANENT),
           "new_res at recycled VA is NOT falsely marked PKG_RES_PERMANENT");
+    nvn_pkg_res_detach_range(old_gen);   // a delayed detach cannot take the new generation
     bool can_punch = nvn_pkg_res_try_begin_punch(new_res);
     CHECK(can_punch, "new_res at recycled VA can begin guest punch");
     if (can_punch) nvn_pkg_res_abort_punch(new_res);
@@ -775,7 +875,7 @@ static void test_pkg_res_detach_on_finalize(void) {
 static void test_sequential_read_faults(void) {
     size_t pg = (size_t)getpagesize();
     tex_fixture_t f;
-    CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x98341527u) == 0,
+    REQUIRE(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x98341527u) == 0,
           "sequential fault fixture initializes");
     nvn_mtl_punch_drain();
     volatile uint8_t *src = f.tex_mem;
@@ -800,6 +900,17 @@ static void test_sequential_read_faults(void) {
     CHECK(nvn_dirty_since((uint8_t *)f.tex_mem + 3 * pg, pg, stamp) &&
           !nvn_dirty_since((uint8_t *)f.tex_mem + 4 * pg, pg, stamp),
           "a prefetched page still faults and stamps only the written page");
+    uint64_t faults, f1, preps;
+    nvn_dirty_stats(&faults, &preps);
+    for (size_t i = 4; i < pages; i++) {
+        src[i * pg] ^= 0x5a;
+        f.golden[i * pg] ^= 0x5a;
+    }
+    f.golden[3 * pg + 1] = 0xA7;
+    nvn_dirty_stats(&f1, &preps);
+    CHECK(!memcmp(f.tex_mem, f.golden, f.tex_sz), "native writes to restored pages keep every other byte");
+    CHECK(nvn_dirty_adaptive() ? f1 - faults < pages / 8 : f1 - faults == pages - 4, "restored stream coalesces native writes");
+    printf("  [OK] native sequential writes: %zu pages in %llu faults\n", pages - 4, (unsigned long long)(f1 - faults));
     printf("  [OK] native sequential read: %zu pages in %llu worker requests\n", pages, (unsigned long long)calls);
     fixture_destroy(&f);
 }
@@ -807,7 +918,7 @@ static void test_sequential_read_faults(void) {
 static void test_read_fault_boundaries(void) {
     size_t pg = (size_t)getpagesize();
     tex_fixture_t f;
-    CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 256, 256, 2, 0, 0x12984567u) == 0,
+    REQUIRE(fixture_init(&f, NVN_FORMAT_RGBA8, 256, 256, 2, 0, 0x12984567u) == 0,
           "two-level fault fixture initializes");
     // The guard page immediately following the first texture holds a second, independent upload.
     size_t level0 = 256u * 256u * 4u;
@@ -884,7 +995,7 @@ static void test_batch_prep_read_and_same_page_race(void) {
     size_t pg = (size_t)getpagesize();
     tex_fixture_t f;
     @autoreleasepool {
-        CHECK(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x13572468u) == 0,
+        REQUIRE(fixture_init(&f, NVN_FORMAT_RGBA8, 1024, 1024, 1, 0, 0x13572468u) == 0,
               "4 MiB RGBA8 fixture initializes for batch prep_read test");
     }
     uintptr_t plo = ((uintptr_t)f.tex_mem + pg - 1u) & ~(pg - 1u);
@@ -967,6 +1078,8 @@ int main(void) { @autoreleasepool {
     test_pkg_residency_invariants();
     test_raw_reclaim_phys_footprint();
     test_format_roundtrips_and_guards();
+    test_poll_protect();
+    test_storage_lifetime();
     test_nvpkg_batch_phys_footprint();
     test_fault_write_concurrency_and_syscall();
     test_pool_finalize_rw_reclaim();

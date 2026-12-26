@@ -3,7 +3,11 @@
 // 2. g_rh MTLPurgeableStateVolatile lifecycle (fence-gated marking, NonVolatile restore, Empty discard of BOTH ot and heap).
 // 3. NvPkg MTLPurgeableStateVolatile lifecycle, w2<->w3 anti-double-eviction invariant, and Empty re-upload from guest RAM.
 // 4. Dead RT sweep safety with skipped pool read-mark floor guard.
+#include "../nvn/nvn_pkg_residency.h"
+static void gated_note_use(nvn_pkg_res_t *res, uint64_t fence);
+#define nvn_pkg_res_note_use gated_note_use
 #include "../nvn/nvn_mtl.m"
+#undef nvn_pkg_res_note_use
 #include "../nvn/nvn_purgeable.h"
 #include "../nvn/nvn_pkg_residency.h"
 
@@ -13,6 +17,24 @@ module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 
+// Stop a real off-submit lookup after it has loaded pkg_res and before
+// it dereferences the registration. Only the designated reader participates.
+static _Thread_local int stop_at_note;
+static dispatch_semaphore_t captured, proceed;
+static void check_reader_gate(void) {
+    if (stop_at_note) {
+        fprintf(stderr, "FAIL: off-submit lookup never reached the registration\n");
+        _exit(1);   // Do not leave the submit thread blocked on captured.
+    }
+}
+static void gated_note_use(nvn_pkg_res_t *res, uint64_t fence) {
+    if (stop_at_note) {
+        stop_at_note = 0;
+        dispatch_semaphore_signal(captured);
+        dispatch_semaphore_wait(proceed, DISPATCH_TIME_FOREVER);
+    }
+    nvn_pkg_res_note_use(res, fence);
+}
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 static void finish(void) {
@@ -69,6 +91,10 @@ static void test_gmem_lazy_and_cold_prune(void) {
                          !posix_memalign((void **)&m_push, pg, psz) &&
                          !posix_memalign((void **)&m_dir, pg, psz) &&
                          !posix_memalign((void **)&m_ubo, pg, psz));
+    if (!m_unused || !m_push || !m_dir || !m_ubo) {
+        free(m_unused); free(m_push); free(m_dir); free(m_ubo);
+        return;
+    }
     memset(m_unused, 0x11, psz);
     memset(m_push, 0x22, psz);
     memset(m_dir, 0x33, psz);
@@ -300,6 +326,7 @@ static void test_rh_volatile_and_empty(void) {
             ed.size = 4ull << 20;
             ed.storageMode = MTLStorageModePrivate;
             id<MTLHeap> eh = [g_dev newHeapWithDescriptor:ed];
+            if (!eh) { CHECK("warm floor heap allocation", 0); return; }
             res_add(eh);
             [extra_heaps addObject:eh];
             rh_wait(eh);
@@ -341,7 +368,7 @@ static void test_nvpkg_volatile_and_anti_double_eviction(void) {
     memset(mem, 0x5a, poolsize);
     pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = poolsize,
                    .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
-    mtl_pool_add(mem, poolsize); nvn_dirty_add_range(mem, poolsize);
+    mtl_pool_add(mem, poolsize); nvn_dirty_add_pool(&pool, mem, poolsize);
 
     tex_t t[2];
     int id0 = 500;
@@ -390,8 +417,37 @@ static void test_nvpkg_volatile_and_anti_double_eviction(void) {
 
     // Simulate OS purge of pk0->tex while Volatile, then re-resolve via tex_mtl -> must re-upload 0x5a from guest RAM!
     id<MTLTexture> old_tex0 = pk0->tex;
+    MTLTextureDescriptor *spare_desc = tex_desc(&t[0], 1);
+    spare_desc.usage = old_tex0.usage;
+    pk0->spare = [g_dev newTextureWithDescriptor:spare_desc];
+    res_add(pk0->spare);
+    id<MTLTexture> spare0 = pk0->spare;
     [old_tex0 setPurgeableState:MTLPurgeableStateEmpty];
     nvn_purgeable_stats_t ps_before; nvn_purgeable_get_stats(&ps_before);
+    // A present can be the first observer. It cannot run pkg_upload, and
+    // NonVolatile after Empty does not make the contents valid again.
+    __block int refused = 0;
+    __block id<MTLTexture> observed = nil;
+    tex_t present = t[0];
+    dispatch_semaphore_t seen = dispatch_semaphore_create(0), replaced = dispatch_semaphore_create(0);
+    captured = dispatch_semaphore_create(0); proceed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        stop_at_note = 1;
+        id<MTLTexture> first = tex_mtl(&present);
+        id<MTLTexture> second = tex_mtl(&present);
+        refused = !first && !second && !tex_made(&present);
+        check_reader_gate();
+        dispatch_semaphore_signal(seen);
+        dispatch_semaphore_wait(replaced, DISPATCH_TIME_FOREVER);
+        observed = tex_made(&present);
+        dispatch_semaphore_signal(seen);
+    });
+    dispatch_semaphore_wait(captured, DISPATCH_TIME_FOREVER);
+    CHECK("present reached the still-volatile package", atomic_load(&pk0->pkg_res->state) & PKG_RES_GPU_VOLATILE);
+    dispatch_semaphore_signal(proceed);
+    dispatch_semaphore_wait(seen, DISPATCH_TIME_FOREVER);
+    CHECK("off-submit reads leave Empty pending", refused && pkg_gpu_missing(pk0));
+    uint64_t before = g_pkg_reuploads;
     mtl_sub_begin();
     id<MTLTexture> resolved0 = tex_mtl(&t[0]);
     CHECK("tex_mtl restored/re-uploaded purged NvPkg texture", resolved0 != nil && resolved0 != old_tex0);
@@ -399,11 +455,43 @@ static void test_nvpkg_volatile_and_anti_double_eviction(void) {
     nvn_purgeable_stats_t ps_after; nvn_purgeable_get_stats(&ps_after);
     CHECK("telemetry recorded empty reload", ps_after.pkg_empty_reloaded == ps_before.pkg_empty_reloaded + 1);
     finish();
+    dispatch_semaphore_signal(replaced);
+    dispatch_semaphore_wait(seen, DISPATCH_TIME_FOREVER);
+    CHECK("same reader retains the newly published texture", observed == resolved0);
+    CHECK("reused spare no longer aliases the active copy", spare0 && resolved0 == spare0 && !pk0->spare);
+    CHECK("one whole reload after the present", g_pkg_reuploads == before + 1 && !pk0->part);
+    uint8_t *pixels = malloc(one);
+    int ok = pixels && !nvn_mtl_readback_tex_sync((__bridge CFTypeRef)resolved0, pk0->pkg_res->up_gen,
+                                                 0, 0, 256, 256, 1, 1024, 256, 1, pixels, one);
+    CHECK("purged texture reloaded every byte from the pool", ok && !memcmp(pixels, mem, 256 * 1024));
+    free(pixels);
 
-    // Also verify pkg_evict_idle SKIPS guest-punched pk1!
+    // Retire a volatile package while a reader is between its registration
+    // load and note_use. A volatile copy discarded by the OS remains invalid.
+    mtl_sub_begin(); finish();
+    os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+    g_tu_now += 400;
+    vn = 0;
+    (void)pkg_sweep_volatile(300, &vn);
+    CHECK("reloaded package became volatile before eviction", vn == 1 && (atomic_load(&pk0->pkg_res->state) & PKG_RES_GPU_VOLATILE));
+    [resolved0 setPurgeableState:MTLPurgeableStateEmpty];
+    nvn_pkg_res_t *registration = pk0->pkg_res;
+    uint64_t uid = registration->uid;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        stop_at_note = 1;
+        observed = tex_mtl(&present);
+        check_reader_gate();
+        dispatch_semaphore_signal(seen);
+    });
+    dispatch_semaphore_wait(captured, DISPATCH_TIME_FOREVER);
     unsigned en = 0;
     (void)pkg_evict_idle(300, &en);
+    CHECK("idle eviction removed exactly the volatile serial", en == 1 && !tex_get(t[0].serial));
     CHECK("pkg_evict_idle skipped punched pk1", tex_get(t[1].serial) == pk1);
+    CHECK("reader still owns the original residency registration", pk0->pkg_res == registration && pk0->pkg_res->uid == uid);
+    dispatch_semaphore_signal(proceed);
+    dispatch_semaphore_wait(seen, DISPATCH_TIME_FOREVER);
+    CHECK("the retained reader rejects the discarded texture after eviction", !observed && pkg_gpu_missing(pk0));
 
     // Un-punch pk1 before teardown so pool cleanup stays clean.
     if (nvn_pkg_res_try_begin_resurrect(pk1->pkg_res)) {
@@ -414,7 +502,7 @@ static void test_nvpkg_volatile_and_anti_double_eviction(void) {
     mtl_pool_del(mem);
     mtl_sub_begin(); finish();
     mtl_drain(); defer_drain_wait(); res_commit();
-    nvn_dirty_remove_range(mem);
+    nvn_pkg_res_detach_range(nvn_dirty_remove_pool(&pool, mem, poolsize));
     free(mem);
 }
 
@@ -490,6 +578,10 @@ static void test_cross_virtual_pool_phys_alias(void) {
 }
 
 int main(void) { @autoreleasepool {
+    // Only the explicit sweeps in this test may retire the paused reader's
+    // package, even when the host happens to be compressing memory.
+    setenv("DM_NVN_TEX_EVICT_IDLE", "0", 1);
+    setenv("DM_NVN_MEM_PRESSURE", "0", 1);
     setenv("DM_NVN_GUEST_PUNCH", "0", 1);   // keep pk0 unpunched during manual CAS anti-double-eviction setup (auto-punch is covered by t_pkg_punch)
     mtl_init();
     test_gmem_lazy_and_cold_prune();

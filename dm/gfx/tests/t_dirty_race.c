@@ -6,6 +6,8 @@
 // Expected values do not depend on the implementation under test: after B's prep_write returns, this page must really be writable (reading 16 bytes into it gives 16; writing one byte directly does not hang and reads back as written),
 // and this write must be recorded as dirty (nvn_dirty_since returns 1 for a stamp taken before the page was set read-only).
 #include <stdatomic.h>
+#include <mach/mach_time.h>
+static uint64_t t_absolute_time(void);
 static void t_before_store(const volatile void *object);
 static void t_after_unpin(const volatile void *object);
 // Observe the clock increment before its value reaches the page generation, at the real publication seam in both unprotect paths.
@@ -24,7 +26,9 @@ static void t_after_unpin(const volatile void *object);
     res_; \
 })
 #define mprotect t_mprotect
+#define mach_absolute_time t_absolute_time
 #include "../nvn/nvn_dirty.c"
+#undef mach_absolute_time
 #undef mprotect
 int mprotect(void *, size_t, int);
 #include <fcntl.h>
@@ -81,9 +85,116 @@ int t_mprotect(void *a, size_t n, int prot) {
     return result;
 }
 
+// Exercise the fault path's timeout without making the test sleep. A timeout
+// must leave a pending diagnostic for normal code instead of using stdio.
+static _Thread_local uint64_t fake_tick;
+static uint64_t t_absolute_time(void) {
+    if (!fake_tick) return mach_absolute_time();
+    uint64_t now = fake_tick;
+    fake_tick += (BUSY_WAIT_MS + 1ull) * 1000000ull * g_tb.denom / g_tb.numer;
+    return now;
+}
+static void busy_timeout(void) {
+    _Atomic uint8_t st = PG_BUSY;
+    range_t range = {.state = &st};
+    fake_tick = 1;
+    int ok = busy_wait(&range, 0);
+    fake_tick = 0;
+    EXPECT("BUSY timeout declines the fault", 0, ok);
+    EXPECT("BUSY timeout queued exactly one diagnostic", 1, atomic_exchange(&g_busy_timeouts, 0));
+}
+
 static int test_punch(uintptr_t lo, size_t bytes) { return mprotect((void *)lo, bytes, PROT_NONE); }
 static int test_restore(uintptr_t page, int write) {
     return mprotect((void *)page, g_pg, write ? PROT_READ | PROT_WRITE : PROT_READ);
+}
+// Rendezvous inside the reclaim callback, after PROT_NONE and before
+// PG_PUNCHED. The first native load must reach the pinned BUSY descriptor.
+static _Atomic int first_read, first_done;
+static uint8_t first_value;
+static range_t *first_range;
+static void *read_first_punch(void *page) {
+    while (!atomic_load(&first_read)) sched_yield();
+    if (atomic_load(&first_read) > 0) first_value = *(volatile uint8_t *)page;
+    atomic_store(&first_done, 1);
+    return NULL;
+}
+static int punch_with_reader(uintptr_t lo, size_t bytes) {
+    if (test_punch(lo, bytes)) return -1;
+    int reserved = nvn_dirty_punched_pages() == 1;
+    EXPECT("first PROT_NONE has a published live reservation", 1, reserved);
+    atomic_store(&first_read, reserved ? 1 : -1);
+    while (!atomic_load(&first_range->pins) && !atomic_load(&first_done)) sched_yield();
+    EXPECT("read fault entered BUSY before the callback returned", 1, !!atomic_load(&first_range->pins));
+    return 0;
+}
+static int refuse_punch(uintptr_t lo, size_t bytes) {
+    (void)lo;
+    EXPECT("failed reclaim also reserves all pages", bytes / g_pg, nvn_dirty_punched_pages());
+    return -1;
+}
+static void first_punch(size_t pg) {
+    uint8_t *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { g_fail++; return; }
+    m[0] = 0x5d;
+    nvn_dirty_add_range(m, 2 * pg);
+    nvn_dirty_protect(m, 2 * pg);
+    first_range = find_span((uintptr_t)m, pg);
+    EXPECT("no prior resurrection masks first-read race", 0, atomic_load(&g_res_epoch));
+    nvn_dirty_set_resurrect_hooks(test_restore, punch_with_reader);
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, read_first_punch, m)) abort();
+    int rc = nvn_dirty_punch_pages((uintptr_t)m, (uintptr_t)m + pg);
+    if (rc) atomic_store(&first_read, -1);
+    pthread_join(reader, NULL);
+    EXPECT("first punch succeeded", 0, rc);
+    EXPECT("native load completed with original data", 0x5d, first_value);
+    EXPECT("one resurrection balances the reservation", 0, nvn_dirty_punched_pages());
+    nvn_dirty_set_resurrect_hooks(test_restore, refuse_punch);
+    EXPECT("failed reclaim reports error", -1, nvn_dirty_punch_pages((uintptr_t)m, (uintptr_t)m + 2 * pg));
+    EXPECT("failed reclaim rolls back both pages", 0, nvn_dirty_punched_pages());
+    EXPECT("failed reclaim preserves read protection", PG_PROT, atomic_load(&first_range->state[1]));
+    EXPECT("failed reclaim preserves original data", 0x5d, m[0]);
+    nvn_dirty_remove_range(m);
+    nvn_dirty_set_resurrect_hooks(NULL, NULL);
+    munmap(m, 2 * pg);
+}
+// A failed readback must leave the original page inaccessible. Neither a
+// second registration nor a zero-copy buffer may expose the discarded bytes.
+static int failed_restores;
+static int refuse_restore(uintptr_t page, int write) {
+    (void)page; (void)write;
+    if (++failed_restores > 2) abort();   // fail the test instead of spinning on a regression
+    return -1;
+}
+static void failed_readback(size_t pg) {
+    uint8_t *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { g_fail++; return; }
+    int alias = 0;
+    m[pg] = 0x5d;
+    nvn_dirty_add_range(m, 2 * pg);
+    nvn_dirty_protect(m, 2 * pg);
+    nvn_dirty_set_resurrect_hooks(refuse_restore, test_punch);
+    EXPECT("readback failure fixture punches the second page", 0, nvn_dirty_punch_pages((uintptr_t)m + pg, (uintptr_t)m + 2 * pg));
+    uint64_t adds = nvn_dirty_adds();
+    EXPECT("failed readback refuses the overlapping pool", 0, nvn_dirty_add_pool(&alias, m, 2 * pg));
+    EXPECT("no overlapping registration published", 0, nvn_dirty_pool_generation(&alias, m, 2 * pg));
+    EXPECT("failed registration leaves the add count unchanged", adds, nvn_dirty_adds());
+    int opened = nvn_dirty_open(m, 2 * pg);
+    if (opened) nvn_dirty_close();
+    EXPECT("failed readback refuses the zero-copy buffer", 0, opened);
+    EXPECT("each operation tried readback once", 2, failed_restores);
+    nvn_dirty_protect(m, 2 * pg);
+    EXPECT("failed readback keeps the original page punched", 1, nvn_dirty_punched_pages());
+    EXPECT("re-protection cannot expose the discarded page", 0, page_readable((uintptr_t)m + pg));
+    EXPECT("the preceding page was never opened", 0, page_writable((uintptr_t)m));
+    nvn_dirty_set_resurrect_hooks(test_restore, test_punch);
+    EXPECT("registration succeeds after readback recovers", 1, nvn_dirty_add_pool(&alias, m, 2 * pg));
+    EXPECT("the original byte is readable again", 0x5d, m[pg]);
+    nvn_dirty_remove_pool(&alias, m, 2 * pg);
+    nvn_dirty_remove_range(m);
+    nvn_dirty_set_resurrect_hooks(NULL, NULL);
+    munmap(m, 2 * pg);
 }
 // prep_write sees a punched page, then a native load restores it read-only before
 // the writer takes it. A kernel write cannot rely on a second data abort to retry.
@@ -308,6 +419,48 @@ static void fault_vs_concurrent_protect(size_t pg, int is_prep) {
     munmap(m, 2 * pg);
 }
 
+static void streaming(size_t pg) {
+    enum { N = 256 };
+    uint8_t *m = mmap(NULL, (N + 2) * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { g_fail++; return; }
+    volatile uint8_t *v = m;
+    nvn_dirty_add_range(m, (N + 2) * pg);
+    uint64_t stamp = nvn_dirty_now(), calls = atomic_load(&g_mp_calls), faults = atomic_load(&g_faults);
+    nvn_dirty_protect_upload(m, N * pg);
+    EXPECT("one mprotect arms the upload", 1, atomic_load(&g_mp_calls) - calls);
+    nvn_dirty_protect_upload(m + N * pg, 2 * pg);
+    calls = atomic_load(&g_mp_calls);
+    v[0] = 1;
+    EXPECT("one cold store leaves the next page clean", 0, nvn_dirty_since(m + pg, pg, stamp));
+    for (size_t i = 1; i < N; i++) v[i * pg] = (uint8_t)i;
+    int missed = 0;
+    for (size_t i = 0; i < N; i++) missed += !nvn_dirty_since(m + i * pg, pg, stamp);
+    EXPECT("sequential writes missed", 0, missed);
+    EXPECT("stream does not cross the next upload", 0, nvn_dirty_since(m + N * pg, 2 * pg, stamp));
+    EXPECT("faults for 256 native stores", nvn_dirty_adaptive() ? 17 : N, atomic_load(&g_faults) - faults);
+    EXPECT("mprotect calls for 256 native stores", nvn_dirty_adaptive() ? 17 : N, atomic_load(&g_mp_calls) - calls);
+    nvn_dirty_protect_upload(m, 16 * pg);
+    nvn_dirty_protect_shadow(m + 6 * pg, pg);
+    nvn_dirty_protect_sparse(m + 7 * pg, pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("the speculative run stops before a watched page", 0, nvn_dirty_since(m + 6 * pg, 2 * pg, stamp));
+    nvn_dirty_protect(m + 3 * pg, pg);
+    stamp = nvn_dirty_now(); v[3 * pg]++;
+    EXPECT("after re-arm a later store still faults", 1, nvn_dirty_since(m + 3 * pg, pg, stamp));
+    prep_write(m, 16 * pg);
+    nvn_dirty_protect_upload(m, 16 * pg - 1);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("partial last page is excluded", 0, nvn_dirty_since(m + 15 * pg, pg, stamp));
+    prep_write(m, 16 * pg);
+    nvn_dirty_protect_upload(m, 16 * pg);
+    nvn_dirty_add_range(m + 2 * pg, pg);
+    nvn_dirty_protect(m + 2 * pg, pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("no release ahead on shared ranges", 0, nvn_dirty_since(m + 2 * pg, pg, stamp));
+    nvn_dirty_remove_range(m + 2 * pg);
+    nvn_dirty_remove_range(m); munmap(m, (N + 2) * pg);
+}
+
 int main(void) {
     crash_install();
     size_t pg = (size_t)getpagesize();
@@ -330,6 +483,7 @@ int main(void) {
     EXPECT("this write is recorded as dirty (against a stamp from before set-read-only)", 1, nvn_dirty_since(g_page, 16, stamp));
     close(fd);
     busy_protect(pg);
+    busy_timeout();
     stamp_order(pg);
     generation_publish(pg, 0);
     generation_publish(pg, 1);
@@ -337,9 +491,12 @@ int main(void) {
     open_waits_busy(pg);
     open_shared_page(pg);
     gpu_written(pg);
+    streaming(pg);
     foreign_ro_on_none_page(pg);
     fault_vs_concurrent_protect(pg, 0);
     fault_vs_concurrent_protect(pg, 1);
+    first_punch(pg);
+    failed_readback(pg);
     read_before_punched_write(pg);
     printf("t_dirty_race: %s\n", g_fail ? "FAILED" : "all passed"); return g_fail != 0;
 }

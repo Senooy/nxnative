@@ -1,5 +1,6 @@
 // Shared atomic residency & anti-double-eviction registry for uploaded textures.
 #include "nvn_pkg_residency.h"
+#include <assert.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -10,8 +11,12 @@ typedef struct pkg_res_slot {
     nvn_pkg_res_t pub; // Must stay first so (nvn_pkg_res_t *) == (pkg_res_slot_t *)
     _Atomic uint32_t refs;
     _Atomic uint32_t punched_pages;
-    uint32_t tab_idx;
-    uint8_t in_table;
+    union {
+        uint32_t tab_idx;
+        struct pkg_res_slot *detached_next;   // only after unlink_locked
+    };
+    uint64_t pool_gen;
+    uint8_t in_table, orphan;   // under g_pkg_res_mu; an orphan's reference belongs to its punched pages
 } pkg_res_slot_t;
 
 // Leaf mutex: NEVER acquired inside g_slot_mu, g_rmu, g_smu, g_res_mu, or g_res_commit_mu,
@@ -25,9 +30,15 @@ static inline pkg_res_slot_t *slot_of(nvn_pkg_res_t *res) {
 }
 
 static size_t host_pg(void) {
-    static size_t pg;
-    if (!pg) pg = (size_t)getpagesize();
-    return pg;
+    return (size_t)getpagesize();
+}
+
+// PERMANENT can be raised by an overlapping registration, pool promotion or
+// teardown even while BUSY. Never lose it by storing a stale state snapshot.
+static void finish_transition(nvn_pkg_res_t *res, uint32_t clear, uint32_t set) {
+    uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&res->state, &s, (s & ~(clear | PKG_RES_BUSY)) | set,
+                                                  memory_order_release, memory_order_relaxed)) {}
 }
 
 static void slot_destroy(pkg_res_slot_t *s) {
@@ -68,8 +79,8 @@ nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_
     if (!s) return NULL;
     size_t pg = host_pg();
     uintptr_t plo = 0, phi = 0;
-    if (pkg_base && pkg_size >= pg) {
-        uintptr_t end = pkg_base <= UINTPTR_MAX - pkg_size ? pkg_base + pkg_size : UINTPTR_MAX;
+    uintptr_t end = pkg_base <= UINTPTR_MAX - pkg_size ? pkg_base + pkg_size : UINTPTR_MAX;
+    if (pkg_base && pkg_size >= pg && pkg_size <= UINTPTR_MAX - pkg_base) {
         uintptr_t lo = (pkg_base + pg - 1) & ~(pg - 1);
         uintptr_t hi = end & ~(pg - 1);
         if (hi > lo) { plo = lo; phi = hi; }
@@ -88,6 +99,7 @@ nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_
     s->pub.punch_lo = plo;
     s->pub.punch_hi = phi;
     s->pub.pkg_base = pkg_base;
+    s->pool_gen = meta ? meta->pool_gen : 0;
     s->pub.pkg_size = pkg_size;
     s->pub.up_gen = up_gen;
     s->pub.last_use_fence = 0;
@@ -97,10 +109,13 @@ nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_
     atomic_init(&s->punched_pages, 0);
 
     pthread_mutex_lock(&g_pkg_res_mu);
-    if (plo < phi) {
+    if (pkg_size) {
         for (size_t i = 0; i < g_ntab; i++) {
             pkg_res_slot_t *e = g_tab[i];
-            if (e->pub.punch_lo < phi && e->pub.punch_hi > plo) {
+            // A smaller alias can use just part of an interior page. It need
+            // not have any punchable interior of its own.
+            uintptr_t a = e->pub.pkg_base, b = e->pub.pkg_size <= UINTPTR_MAX - a ? a + e->pub.pkg_size : UINTPTR_MAX;
+            if ((e->pub.punch_lo < end && e->pub.punch_hi > pkg_base) || (plo < b && phi > a)) {
                 atomic_fetch_or_explicit(&e->pub.state, PKG_RES_PERMANENT, memory_order_release);
                 st |= PKG_RES_PERMANENT;
             }
@@ -125,59 +140,53 @@ nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_
     return &s->pub;
 }
 
+static void unlink_locked(pkg_res_slot_t *s) {
+    uint32_t idx = s->tab_idx;
+    pkg_res_slot_t *last = g_tab[--g_ntab];
+    if (idx < g_ntab) {
+        g_tab[idx] = last;
+        last->tab_idx = idx;
+    }
+    s->in_table = 0;
+}
+
 void nvn_pkg_res_unregister(nvn_pkg_res_t *res) {
     if (!res) return;
     pkg_res_slot_t *s = slot_of(res);
-    pthread_mutex_lock(&g_pkg_res_mu);
-    if (s->in_table) {
-        uint32_t idx = s->tab_idx;
-        pkg_res_slot_t *last = g_tab[--g_ntab];
-        if (idx < g_ntab) {
-            g_tab[idx] = last;
-            last->tab_idx = idx;
-        }
-        s->in_table = 0;
-    }
-    pthread_mutex_unlock(&g_pkg_res_mu);
-    atomic_fetch_or_explicit(&res->state, PKG_RES_PERMANENT, memory_order_release);
+    nvn_pkg_res_mark_permanent(res);
     nvn_pkg_res_wait_idle(res);
-    nvn_pkg_res_release(res);
+    // The guest may copy or re-upload this storage after the last texture
+    // object dies. Removing the only readback source here exposed zero pages.
+    pthread_mutex_lock(&g_pkg_res_mu);
+    int keep = s->in_table && (atomic_load_explicit(&res->state, memory_order_acquire) & PKG_RES_GUEST_PUNCHED);
+    if (keep) s->orphan = 1;
+    else if (s->in_table) unlink_locked(s);
+    pthread_mutex_unlock(&g_pkg_res_mu);
+    if (!keep) nvn_pkg_res_release(res);
 }
 
-void nvn_pkg_res_detach_range(uintptr_t lo, uintptr_t hi) {
-    if (hi <= lo) return;
-    for (;;) {
-        pkg_res_slot_t *wait_buf[64];
-        size_t nwait = 0;
-        int more = 0;
-        pthread_mutex_lock(&g_pkg_res_mu);
-        for (size_t i = 0; i < g_ntab; ) {
-            pkg_res_slot_t *s = g_tab[i];
-            uintptr_t e_end = s->pub.pkg_base <= UINTPTR_MAX - s->pub.pkg_size
-                              ? s->pub.pkg_base + s->pub.pkg_size : UINTPTR_MAX;
-            if (s->pub.pkg_base < hi && e_end > lo) {
-                pkg_res_slot_t *last = g_tab[--g_ntab];
-                if (i < g_ntab) {
-                    g_tab[i] = last;
-                    last->tab_idx = (uint32_t)i;
-                }
-                s->in_table = 0;
-                atomic_fetch_or_explicit(&s->pub.state, PKG_RES_PERMANENT, memory_order_release);
-                if (nwait < 64) {
-                    atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
-                    wait_buf[nwait++] = s;
-                }
-                if (nwait == 64) { more = 1; break; }
-            } else {
-                i++;
-            }
-        }
-        pthread_mutex_unlock(&g_pkg_res_mu);
-        for (size_t i = 0; i < nwait; i++) {
-            nvn_pkg_res_wait_idle(&wait_buf[i]->pub);
-            nvn_pkg_res_release(&wait_buf[i]->pub);
-        }
-        if (!more) break;
+void nvn_pkg_res_detach_range(uint64_t pool_gen) {
+    if (!pool_gen) return;
+    // Unlink the entire generation in one pass. Each detached slot owns
+    // either a new reference or the one transferred from its orphaned pages.
+    pkg_res_slot_t *detached = NULL;
+    pthread_mutex_lock(&g_pkg_res_mu);
+    for (size_t i = 0; i < g_ntab; ) {
+        pkg_res_slot_t *s = g_tab[i];
+        if (s->pool_gen != pool_gen) { i++; continue; }
+        assert(s->in_table && s->tab_idx == i);
+        unlink_locked(s);
+        nvn_pkg_res_mark_permanent(&s->pub);
+        if (!s->orphan) nvn_pkg_res_retain(&s->pub);
+        s->detached_next = detached;
+        detached = s;
+    }
+    pthread_mutex_unlock(&g_pkg_res_mu);
+    while (detached) {
+        pkg_res_slot_t *s = detached;
+        detached = s->detached_next;
+        nvn_pkg_res_wait_idle(&s->pub);
+        nvn_pkg_res_release(&s->pub);
     }
 }
 
@@ -187,11 +196,13 @@ nvn_pkg_res_t *nvn_pkg_res_find_and_retain(uintptr_t page_addr) {
     for (size_t i = 0; i < g_ntab; i++) {
         pkg_res_slot_t *e = g_tab[i];
         if (page_addr >= e->pub.punch_lo && page_addr < e->pub.punch_hi) {
-            atomic_fetch_add_explicit(&e->refs, 1, memory_order_relaxed);
-            found = e;
-            break;
+            // Table compaction can put an overlapping alias before the owner.
+            uint32_t st = atomic_load_explicit(&e->pub.state, memory_order_acquire);
+            if (!found || (st & (PKG_RES_GUEST_PUNCHED | PKG_RES_BUSY))) found = e;
+            if (st & PKG_RES_GUEST_PUNCHED) break;
         }
     }
+    if (found) nvn_pkg_res_retain(&found->pub);
     pthread_mutex_unlock(&g_pkg_res_mu);
     return found ? &found->pub : NULL;
 }
@@ -227,18 +238,16 @@ void nvn_pkg_res_update_tex(nvn_pkg_res_t *res, CFTypeRef new_tex_cf, uint64_t u
     const void *old_cf = res->tex_cf;
     res->tex_cf = new_tex_cf ? CFRetain(new_tex_cf) : NULL;
     res->up_gen = up_gen;
+    res->revision++;
     if (meta && res->tex_meta) *(nvn_pkg_res_meta_t *)res->tex_meta = *meta;
-    uint32_t cur = atomic_load_explicit(&res->state, memory_order_relaxed);
-    uint32_t next = (cur & ~(PKG_RES_GPU_VOLATILE | PKG_RES_BUSY));
-    if (res->tex_cf) next |= PKG_RES_GPU_RESIDENT;
-    else next &= ~PKG_RES_GPU_RESIDENT;
-    atomic_store_explicit(&res->state, next, memory_order_release);
+    finish_transition(res, PKG_RES_GPU_VOLATILE | PKG_RES_GPU_RESIDENT, res->tex_cf ? PKG_RES_GPU_RESIDENT : 0);
     if (old_cf) CFRelease(old_cf);
 }
 
 void nvn_pkg_res_note_use(nvn_pkg_res_t *res, uint64_t fence) {
     if (!res) return;
-    if (fence > res->last_use_fence) res->last_use_fence = fence;
+    uint64_t old = atomic_load_explicit(&res->last_use_fence, memory_order_relaxed);
+    while (old < fence && !atomic_compare_exchange_weak(&res->last_use_fence, &old, fence)) {}
 }
 
 bool nvn_pkg_res_try_begin_punch(nvn_pkg_res_t *res) {
@@ -256,9 +265,7 @@ void nvn_pkg_res_commit_punch(nvn_pkg_res_t *res, uint32_t punched_pages) {
     if (!res) return;
     pkg_res_slot_t *sl = slot_of(res);
     atomic_store_explicit(&sl->punched_pages, punched_pages, memory_order_release);
-    uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
-    uint32_t next = (s & ~(PKG_RES_GUEST_RESIDENT | PKG_RES_BUSY)) | PKG_RES_GUEST_PUNCHED;
-    atomic_store_explicit(&res->state, next, memory_order_release);
+    finish_transition(res, PKG_RES_GUEST_RESIDENT, PKG_RES_GUEST_PUNCHED);
 }
 
 void nvn_pkg_res_abort_punch(nvn_pkg_res_t *res) {
@@ -285,14 +292,17 @@ int nvn_pkg_res_commit_resurrect_pages(nvn_pkg_res_t *res, uint32_t npages) {
     if (!npages) npages = 1;
     pkg_res_slot_t *sl = slot_of(res);
     uint32_t prev = atomic_fetch_sub_explicit(&sl->punched_pages, npages, memory_order_acq_rel);
-    uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
-    uint32_t next = s & ~PKG_RES_BUSY;
     int all_done = (prev <= npages);
     if (all_done) {
         atomic_store_explicit(&sl->punched_pages, 0, memory_order_relaxed);
-        next = (next & ~PKG_RES_GUEST_PUNCHED) | PKG_RES_GUEST_RESIDENT;
-    }
-    atomic_store_explicit(&res->state, next, memory_order_release);
+        finish_transition(res, PKG_RES_GUEST_PUNCHED, PKG_RES_GUEST_RESIDENT);
+        // The worker still owns its lookup reference across this handoff.
+        pthread_mutex_lock(&g_pkg_res_mu);
+        int drop = sl->in_table && sl->orphan;
+        if (drop) unlink_locked(sl);
+        pthread_mutex_unlock(&g_pkg_res_mu);
+        if (drop) nvn_pkg_res_release(res);
+    } else nvn_pkg_res_abort_resurrect(res);
     return all_done;
 }
 
@@ -318,9 +328,7 @@ bool nvn_pkg_res_try_begin_volatile(nvn_pkg_res_t *res) {
 
 void nvn_pkg_res_commit_volatile(nvn_pkg_res_t *res) {
     if (!res) return;
-    uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
-    uint32_t next = (s & ~(PKG_RES_GPU_RESIDENT | PKG_RES_BUSY)) | PKG_RES_GPU_VOLATILE;
-    atomic_store_explicit(&res->state, next, memory_order_release);
+    finish_transition(res, PKG_RES_GPU_RESIDENT, PKG_RES_GPU_VOLATILE);
 }
 
 void nvn_pkg_res_abort_volatile(nvn_pkg_res_t *res) {
@@ -342,16 +350,7 @@ bool nvn_pkg_res_try_restore_gpu(nvn_pkg_res_t *res) {
 
 void nvn_pkg_res_commit_restore_gpu(nvn_pkg_res_t *res, int was_purged) {
     if (!res) return;
-    uint32_t s = atomic_load_explicit(&res->state, memory_order_relaxed);
-    uint32_t next;
-    if (was_purged) {
-        // Keep GPU_RESIDENT cleared (and BUSY cleared so mark_gpu_fresh or caller handles re-upload;
-        // GUEST_RESIDENT is guaranteed set, preserving the quiescent invariant).
-        next = s & ~(PKG_RES_GPU_VOLATILE | PKG_RES_GPU_RESIDENT | PKG_RES_BUSY);
-    } else {
-        next = (s & ~(PKG_RES_GPU_VOLATILE | PKG_RES_BUSY)) | PKG_RES_GPU_RESIDENT;
-    }
-    atomic_store_explicit(&res->state, next, memory_order_release);
+    finish_transition(res, PKG_RES_GPU_VOLATILE | PKG_RES_GPU_RESIDENT, was_purged ? 0 : PKG_RES_GPU_RESIDENT);
 }
 
 void nvn_pkg_res_mark_gpu_fresh(nvn_pkg_res_t *res) {
@@ -359,7 +358,8 @@ void nvn_pkg_res_mark_gpu_fresh(nvn_pkg_res_t *res) {
     uint32_t s = atomic_load_explicit(&res->state, memory_order_acquire);
     uint32_t next;
     do {
-        next = (s & ~(PKG_RES_GPU_VOLATILE | PKG_RES_BUSY)) | PKG_RES_GPU_RESIDENT;
+        if (s & (PKG_RES_BUSY | PKG_RES_GPU_VOLATILE)) return;
+        next = s | PKG_RES_GPU_RESIDENT;
     } while (!atomic_compare_exchange_weak_explicit(&res->state, &s, next,
                                                     memory_order_release, memory_order_acquire));
 }

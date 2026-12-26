@@ -144,7 +144,11 @@ static int bcp_find(const tex_t *t, tex_t *o) {
 static id<MTLTexture> bcp_have(const tex_t *t) {
     id o = tex_made(t);
     if (!o && t->pool) { alias_key k = tex_alias_key(t); o = own_alias_peek(&k); }   // (sharing is by a pool's storage)
-    if (!o && t->pool) { NvPkg *pk = pkg_shared(t); if (pk) o = pkg_ensure_gpu_live(pk, t, on_sub_thread(), NULL); }
+    if (!o && t->pool) {
+        NvPkg *pk = pkg_shared(t);
+        if (pk) o = pkg_snapshot(pk, 1, NULL);
+        if (pk && !o && on_sub_thread()) o = tex_mtl(t);   // Empty needs the full upload, including edge snapshots
+    }
     if (![o conformsToProtocol:@protocol(MTLTexture)]) return nil;
     id<MTLTexture> m = o; while (m.parentTexture) m = m.parentTexture;
     return m;

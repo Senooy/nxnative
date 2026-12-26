@@ -2139,7 +2139,7 @@ int main(void) {
         NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
         P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, sizeof storage);
         P(nvnMemoryPoolInitialize)(&pool, &pb);
-        nvn_dirty_remove_range(storage);
+        nvn_dirty_remove_pool(&pool, storage, sizeof storage);
         NVNtextureBuilder b; NVNtexture texture; NVNpackagedTextureLayout layout = {{1}};
         P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
         P(nvnTextureBuilderSetSize2D)(&b, 16, 8); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);

@@ -30,8 +30,9 @@ typedef struct nvn_pkg_res {
     uintptr_t punch_hi;         // 16 KiB-aligned interior exclusive end
     uintptr_t pkg_base;         // Full texture guest mem start
     size_t    pkg_size;         // Full texture guest size
+    uint64_t  revision;         // Changes on every backing update, including within one upload batch
     uint64_t  up_gen;           // Upload batch generation (must drain g_up_pending / up_wait_zero & check up_lost_take before punch or GPU readback!)
-    uint64_t  last_use_fence;   // GPU submit fence where tex was last bound (Volatile requires last_use_fence <= g_done)
+    _Atomic uint64_t last_use_fence; // Also updated by off-submit lookups
     void     *tex_meta;         // Heap-allocated nvn_texdesc + layout snapshot for nvn_swizzle
     const void *tex_cf;         // CFRetained CFTypeRef to id<MTLTexture> (NEVER a raw NvPkg* cookie — prevents -[NvPkg dealloc] UAF!)
 } nvn_pkg_res_t;
@@ -39,13 +40,16 @@ typedef struct nvn_pkg_res {
 typedef struct nvn_pkg_res_meta {
     nvn_texdesc d;
     nvn_texlayout L;
+    uint64_t pool_gen;         // Birth generation of the exact owning pool registration
 } nvn_pkg_res_meta_t;
 
 // Registry lifecycle under leaf mutex g_pkg_res_mu (never nested inside g_slot_mu, g_rmu, g_smu, g_res_mu, or g_res_commit_mu).
 nvn_pkg_res_t *nvn_pkg_res_register(uintptr_t pkg_base, size_t pkg_size, uint64_t up_gen,
                                     CFTypeRef tex_cf, const nvn_pkg_res_meta_t *meta, uint32_t extra_flags);
+// Relinquish the texture's reference. Punched guest storage keeps its readback source
+// until the last page returns or the underlying memory pool is detached.
 void nvn_pkg_res_unregister(nvn_pkg_res_t *res);
-void nvn_pkg_res_detach_range(uintptr_t lo, uintptr_t hi);
+void nvn_pkg_res_detach_range(uint64_t pool_gen);
 
 // Lookup & refcounting for fault resurrection worker (retains slot; caller must call nvn_pkg_res_release).
 nvn_pkg_res_t *nvn_pkg_res_find_and_retain(uintptr_t page_addr);

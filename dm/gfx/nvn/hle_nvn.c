@@ -329,7 +329,16 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         }
     }
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
-    else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
+    else if (o->mem) {
+        if (!nvn_dirty_add_pool(o, o->mem, o->size)) {
+            LOG("[RED] MemoryPoolInitialize: cannot register storage %p+%#llx", (void *)o->mem, (unsigned long long)o->size);
+            size_t alen = 0;
+            if (o->mem != share_mem && reback_take(o->mem, &alen)) munmap(o->mem, alen);
+            o->magic = 0; o->mem = NULL;
+            return 0;
+        }
+        mtl_pool_add_owned(o, o->mem, o->size, o->flags);
+    }
     if (o->mem && !(o->flags & 0x200)) dm_device_share(share_mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
@@ -355,8 +364,9 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     if (o->flags & 0x200 && o->vp) vpool_release(o);
     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
         vshadow_drop_phys(o->mem, o->size);
-        nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); mtl_sp_phys_gone(o->mem, o->size); fl_drop(o->mem, o->size);
-        nvn_pkg_res_detach_range((uintptr_t)o->mem, o->size <= UINTPTR_MAX - (uintptr_t)o->mem ? (uintptr_t)o->mem + o->size : UINTPTR_MAX);
+        uint64_t pool_gen = nvn_dirty_remove_pool(o, o->mem, o->size);
+        mtl_pool_del(o); mtl_sp_phys_gone(o->mem, o->size); fl_drop(o->mem, o->size);
+        nvn_pkg_res_detach_range(pool_gen);
         size_t alen = 0; uint8_t *orig = ((o->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) == (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) ? reback_take(o->mem, &alen) : NULL;
         uint8_t *guest_mem = orig ? orig : o->mem;
         uint64_t guest_size = o->size;
@@ -950,6 +960,22 @@ static void ft_poll_hit_push(ft_poll_hit **hit, size_t *nhit, size_t *chit, cons
     ft_prot_span(f, &(*hit)[*nhit].plo, &(*hit)[*nhit].phi);
     (*nhit)++;
 }
+static void ft_poll_protect(const ft_poll_hit *hit, size_t nhit) {
+    if (!nvn_dirty_adaptive()) {
+        for (size_t i = 0; i < nhit; i++) if (hit[i].phi > hit[i].plo) nvn_dirty_protect((const void *)hit[i].plo, hit[i].phi - hit[i].plo);
+        return;
+    }
+    // The dirty-page walk often returns adjacent textures. Re-arm their union
+    // once, preserving rewrite order and never bridging an untracked gap.
+    uintptr_t lo = 0, hi = 0;
+    for (size_t i = 0; i < nhit; i++) {
+        uintptr_t a = hit[i].plo, b = hit[i].phi;
+        if (a >= b) continue;
+        if (hi && a <= hi && b >= lo) { if (a < lo) lo = a; if (b > hi) hi = b; }
+        else { if (hi) nvn_dirty_protect((const void *)lo, hi - lo); lo = a; hi = b; }
+    }
+    if (hi) nvn_dirty_protect((const void *)lo, hi - lo);
+}
 // Later writes (DM_NVN_DIRTY_UPLOAD): once per submission, inspect registered textures whose pages appeared in the dirty-page log ring (or whose demoted hot edge slice changed),
 // falling back to a bounded FT_POLL_BYTES scan on ring overflow.
 void nvn_ft_poll(void) {
@@ -1079,7 +1105,7 @@ void nvn_ft_poll(void) {
     nhit = alive;
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
     uint64_t st = nvn_dirty_now();
-    for (size_t i = 0; i < nhit; i++) if (hit[i].phi > hit[i].plo) nvn_dirty_protect((const void *)hit[i].plo, hit[i].phi - hit[i].plo);
+    ft_poll_protect(hit, nhit);
     static uint64_t up, kept;
     for (size_t i = 0; i < nhit; i++) {   // outside g_ft_mu: the question takes the serial table's and the storage spans' locks
         const tex_t *t = &hit[i].t;
@@ -3446,6 +3472,8 @@ static void tsummary(uint64_t frame) {
       pi = ci; pc = cc; pd = dr_; pf = frame; }
     uint64_t up, re, es = mtl_pkg_edge_skips(), fa, pr, op, oc, ea, eb, ep, ef, efb, wtb, wtn; mtl_pkg_stats(&up, &re); mtl_pkg_edge_stats(&ea, &eb, &ep, &ef, &efb); mtl_wt_stats(&wtb, &wtn); nvn_dirty_stats(&fa, &pr); nvn_dirty_open_stats(&op, &oc);
     { uint64_t sh, st, sm; mtl_spare_stats(&sh, &st, &sm); LOG("[nvn] packaged textures' spares: held %llu, retired idle or at memory pressure %llu, %llu MB", (unsigned long long)sh, (unsigned long long)st, (unsigned long long)sm); }
+    uint64_t runs, extra; nvn_dirty_stream_stats(&runs, &extra);
+    if (runs) LOG("[nvn] sequential writes: %llu runs, %llu additional pages marked dirty (cumulative)", (unsigned long long)runs, (unsigned long long)extra);
     LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, sub-region blits %llu (%llu KB), writes beside a texture only (not re-uploaded) %llu, edge snapshots %llu (%llu KB, peak %llu KB, failed %llu / %llu KB); write-protection faults %llu, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u", up, re, (unsigned long long)wtb, (unsigned long long)(wtn >> 10), es, (unsigned long long)ea, (unsigned long long)(eb >> 10), (unsigned long long)(ep >> 10), (unsigned long long)ef, (unsigned long long)(efb >> 10), fa, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count());
     memset(g_tn, 0, sizeof g_tn);
 }

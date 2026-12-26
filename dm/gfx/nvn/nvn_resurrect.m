@@ -253,10 +253,9 @@ static int map_swz_pages(uintptr_t cur_addr, const uint8_t *src, size_t nbytes, 
 // Return the mapped prefix. A speculative suffix always stays punched.
 static int resurrect_chunk_for_res(nvn_pkg_res_t *res, uintptr_t cur_addr, size_t chunk_pages, int want_prot, int read_fault) {
     size_t pg = (size_t)getpagesize();
-    if (!nvn_pkg_res_try_begin_resurrect(res)) {
-        if (read_fault) chunk_pages = 1;
-        return mprotect((void *)cur_addr, chunk_pages * pg, want_prot) == 0 ? (int)chunk_pages : -1;
-    }
+    // PG_PUNCHED was reserved by the caller. Never publish discarded backing
+    // as valid bytes if the registry cannot supply the corresponding upload.
+    if (!nvn_pkg_res_try_begin_resurrect(res)) return -1;
 
     uintptr_t pkg_base = res->pkg_base;
     size_t pkg_size = res->pkg_size;
@@ -332,13 +331,7 @@ static int resurrect_pages_batch(uintptr_t page_addr, size_t npages, res_request
     while (done < npages) {
         uintptr_t cur = page_addr + done * pg;
         nvn_pkg_res_t *res = nvn_pkg_res_find_and_retain(cur);
-        if (!res) {
-            // Pool/texture was concurrently finalized; restore access without GPU readback.
-            if (mprotect((void *)cur, pg, want_prot) != 0) break;
-            done++;
-            if (request == RES_READ_FAULT) break;
-            continue;
-        }
+        if (!res) break;
         size_t max_in_res = (res->punch_hi > cur) ? (size_t)((res->punch_hi - cur) / pg) : 1u;
         size_t chunk = npages - done;
         if (chunk > max_in_res) chunk = max_in_res;
@@ -458,10 +451,16 @@ static int resurrect_request(uintptr_t page_addr, size_t npages, res_request_t r
     semaphore_signal(g_work_sem);
     for (;;) {
         kern_return_t kr = semaphore_wait(g_slots[idx].done_sem);
-        if (kr == KERN_SUCCESS) break;
-        if (kr != KERN_ABORTED) {
-            atomic_store_explicit(&g_slots[idx].status, RSLOT_FREE, memory_order_release);
-            return -1;
+        if (kr == KERN_ABORTED) continue;
+        // The semaphore wakes us. Acquire the worker's publication before
+        // reading result or making the slot available to another fault.
+        if (atomic_load_explicit(&g_slots[idx].status, memory_order_acquire) == RSLOT_DONE) break;
+        if (kr != KERN_SUCCESS) {
+            // Cancellation is safe only while the worker has not claimed it.
+            uint32_t pending = RSLOT_PENDING;
+            if (atomic_compare_exchange_strong(&g_slots[idx].status, &pending, RSLOT_FREE)) return -1;
+            while (atomic_load_explicit(&g_slots[idx].status, memory_order_acquire) != RSLOT_DONE) sched_yield();
+            break;
         }
     }
     int done = g_slots[idx].result;

@@ -87,6 +87,19 @@ int main(void) { @autoreleasepool {
     res_add(a); res_commit();
     CHECK("an allocation added and committed is in the set", [g_res containsAllocation:a]);
     lazy_race_case();
+    {
+        uint64_t before = g_rs_commits;
+        __weak id<MTLBuffer> gone;
+        @autoreleasepool {
+            id<MTLBuffer> transient = buf(4096);
+            gone = transient;
+            res_add(transient); res_remove(a); res_remove(transient); res_add(a);
+        }
+        CHECK("cancelled changes keep their allocations until the barrier", gone && res_pending());
+        res_commit();
+        CHECK("opposite pending changes need no Metal commit", before == g_rs_commits);
+        CHECK("the barrier preserves prior membership and drains all references", !gone && !res_pending() && [g_res containsAllocation:a]);
+    }
 
     // Removed: alive until its commit, gone after it
     __weak id<MTLBuffer> weak_r = nil;
@@ -137,7 +150,7 @@ int main(void) { @autoreleasepool {
     const char *log;
     g_slow_commit_ns = 0;
     { id<MTLBuffer> c = buf(1u << 20); res_add(c); res_commit(); log = log_new();
-      CHECK("a slow residency commit's line: one add of 1 MB, no removal, not on the feedback queue", count(log, "[RED] slow residency commit:") == 1 && strstr(log, "(adds 1, 1.0 MB; removes 0, 0.0 MB) on thread ") && !strstr(log, "on the feedback queue"));
+      CHECK("a slow residency commit's line: one add of 1 MB, no removal, not on the feedback queue", count(log, "[RED] slow residency commit:") == 1 && strstr(log, "(adds 1, 1.0 MB; removes 0, 0.0 MB) on thread ") && strstr(log, "ms, commit ") && strstr(log, "ms, size ") && !strstr(log, "on the feedback queue"));
       res_remove(c); dispatch_sync(g_feedback_q, ^{ res_commit(); }); log = log_new();
       CHECK("one on the feedback queue says so", count(log, "[RED] slow residency commit:") == 1 && strstr(log, "(adds 0, 0.0 MB; removes 1, 1.0 MB)") && strstr(log, ", on the feedback queue (#2)")); }
     { id<MTLBuffer> c = buf(4096); for (int i = 0; i < 98; i++) { if (i & 1) res_remove(c); else res_add(c); res_commit(); }

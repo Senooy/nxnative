@@ -23,6 +23,10 @@ static void upload_one(id<MTLTexture> dst, NSHashTable *buffers, uint8_t value) 
     @autoreleasepool { [buffers addObject:b]; }
     [g_up_ce fillBuffer:b range:NSMakeRange(off, 256) value:value];
     up_blit_add(b, off, 256, 256, MTLSizeMake(1, 1, 1), dst, 0, 0);
+    // These synthetic producers use blits, whereas the production
+    // deswizzler dispatches compute. Publish all fills before the first
+    // queued buffer-to-texture blit of each batch reads the staging blocks.
+    if (g_nup_blits == 1) g_up_blits[0].bar = 1;
     [g_up_texs addObject:dst];
 }
 int main(void) { @autoreleasepool {
