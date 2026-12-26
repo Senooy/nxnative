@@ -1547,7 +1547,7 @@ check_t_pkg_punch: t_pkg_punch
 t_dirty_race_asan: t_dirty_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_H)
 	clang $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ t_dirty_race.c ../../host/crash.c
 MEMORY_MTL = t_partial_upload t_pkg_evict t_purgeable_residency t_res_commit t_ubd_pf t_upload_slots
-MEMORY_NOHLE = t_pkg_punch t_render_graph
+MEMORY_NOHLE = t_parallel_replay t_pkg_punch t_render_graph
 $(addsuffix _asan,$(MEMORY_MTL)): %_asan: $(OBJ_DIR)/asan-ng/t/%.m.o $(MTL_T_ASAN_NG_OBJ)
 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -o $@ $^ $(FW)
 $(addsuffix _asan,$(MEMORY_NOHLE)): %_asan: $(OBJ_DIR)/asan-ng/t/%.m.o $(MTL_T_ASAN_NG_NOHLE_OBJ)
@@ -1598,6 +1598,16 @@ check_t_render_graph: t_render_graph
 	MTL_DEBUG_LAYER=1 DM_NVN_RG=0 DM_NVN_ENC_THREAD=1 ./t_render_graph
 	MTL_DEBUG_LAYER=1 DM_NVN_RG=1 DM_NVN_ENC_THREAD=0 DM_NVN_CS_HOIST=0 ./t_render_graph
 
+t_parallel_replay: $(OBJ_DIR)/t/t_parallel_replay.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_parallel_replay
+check_t_parallel_replay: t_parallel_replay
+	@set -e; for rg in 0 1; do \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=0 DM_NVN_REPLAY_FAST=1 ./t_parallel_replay; \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=1 DM_NVN_REPLAY_FAST=0 ./t_parallel_replay; \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=1 DM_NVN_REPLAY_FAST=1 ./t_parallel_replay; \
+	done
+
 .PHONY: clean
 clean:
-	rm -rf build t_nvn_rg t_render_graph $(foreach mode,asan tsan,$(addsuffix _$(mode),t_nvn_rg t_dirty_race $(MEMORY_MTL) $(MEMORY_NOHLE)))
+	rm -rf build t_nvn_rg t_render_graph t_parallel_replay $(foreach mode,asan tsan,$(addsuffix _$(mode),t_nvn_rg t_dirty_race $(MEMORY_MTL) $(MEMORY_NOHLE)))

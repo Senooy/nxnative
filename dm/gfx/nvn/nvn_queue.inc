@@ -20,6 +20,7 @@ typedef struct nq_node {
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
     uint64_t submit_rg;   // NQ_COMMANDS: g_reg_gen at publish time so replay does not re-fork pool tables for future frames' concurrent registrations
+    nvn_exec_info info;   // published under nq_mu with the immutable bytes
     size_t vis_last_off;  // NQ_COMMANDS: offset in bytes of last SAMPLES_PASSED reset/report for O(1) visibility pre-linking (SIZE_MAX when none)
     nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
 } nq_node;
@@ -503,7 +504,7 @@ static void *nq_worker(void *unused) {
                 unsigned sub_cls=n->cls_any, sub_worked=n->worked, sub_bar_any=n->bar_any, sub_bar_tail=n->bar_tail;
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
-                    mtl_exec(cur->bytes);
+                    mtl_exec_flat(cur->bytes, cur->length, &cur->info);
                     mtl_sbq_set(NULL); mtl_b2tq_set(NULL, NULL); mtl_ubq_set(NULL);
                     if (cap_on || cur->signal_count || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
                     nq_node *nx = NULL;
@@ -592,7 +593,7 @@ static void *nq_worker(void *unused) {
             if(fence) { uint64_t eqf[2]; nq_queue_qf(q,eqf); for(unsigned i=0;i<cur->signal_count;i++) nq_event_issued(cur->signals[i].event,fence,eqf,cur->signals[i].mode,cur->signals[i].value); }
             if(cur->receipt) nq_put(cur->receipt);
             if(cur->next_receipt) nq_put(cur->next_receipt);
-            free(cur->signals); nq_buf_give_locked(cur->bytes, cur->capacity); free(cur);
+            free(cur->info.addr); free(cur->signals); nq_buf_give_locked(cur->bytes, cur->capacity); free(cur);
         }
         while (q->first && !q->first->first && !q->first->open) {
             nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
@@ -886,6 +887,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
 // A piece runs what its command memory holds at submit, as the GPU runs a command set's bytes: the records that fit in it (nvn_piece_record). A game may record over a called
 // recording before the list that calls it is submitted (docs/reference/nvn-objects.md, "A called recording recorded over before its caller is submitted")
 static void nq_flatten(nq_job *j,const uint8_t *list) {
+    const int fast = mtl_replay_fast();
     const int ubq = mtl_ub_snap_mode() >= 2, sbq = j->cs && mtl_sb_snap_on(), track_w = nq_invalidate_wait_on();
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
@@ -913,6 +915,8 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                 unsigned nvis = 0;
                 do {
                     nq_note_op(cur, p, h);
+                    // All canonical draws, reports and conditions are plain ops.
+                    if (fast) nvn_exec_note(&cur->info, p, h, run_base + (size_t)(p - run));
                     if(__builtin_expect(h.op < 64 ? ((watch_mask >> h.op) & 1u) : (track_w && h.op == OP_REPORT_VALUE), 0)) {
                         if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
                         else {
@@ -956,6 +960,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                     int want_ssbo = (sbq || track_w) && opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;
                     uint8_t *d0 = dst;
                     dst += rec_expand_h(h, p, dst);
+                    if (fast && (opc == OPC_DRAW_IND || opc == OPC_DRAW_IDX_IND)) cur->info.indirect_end = (size_t)(dst - base);
                     if(want_ubq) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; nq_ubq_rec(cur, q, x); q += x.size; }
                     else if(want_ssbo) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; if(x.op == OP_BIND_SSBO) nq_track_rec(j, cur, q, x, sbq, track_w); q += x.size; }
                     p += h.size;

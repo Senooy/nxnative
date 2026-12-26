@@ -3,6 +3,8 @@
 // State objects (Blend / Color / ... 4–0x18 bytes) are small structs the game copies by value; their layout is packed in place with bit-fields.
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include "nvn.h"
 #include "nvn_tex.h"
@@ -320,6 +322,45 @@ typedef struct { int32_t on; } p_rast_discard;
 
 // Entry point of the Metal replay layer (nvn_mtl.m): replays a set of command handles into the current submission
 void mtl_exec(const uint8_t *handle);
+// Collected by the sole producer while flattening the command list.
+// No guest data or live renderer state is read. The queue owns the
+// addresses until it retires the node. Missing hints cost only a lookup.
+enum { NVN_QUERY_HINTS = 8192 };
+typedef struct {
+    size_t indirect_end;
+    uint64_t *addr;
+    unsigned count, capacity;
+} nvn_exec_info;
+int mtl_replay_fast(void);
+static inline void nvn_exec_query(nvn_exec_info *info, uint64_t addr) {
+    if (info->count == NVN_QUERY_HINTS) return;
+    if (info->count == info->capacity) {
+        if (!info->capacity && !mtl_replay_fast()) return;
+        unsigned cap = info->capacity ? 2 * info->capacity : 64;
+        uint64_t *buf = (uint64_t *)realloc(info->addr, cap * sizeof *buf);
+        if (!buf) return;
+        info->addr = buf; info->capacity = cap;
+    }
+    info->addr[info->count++] = addr;
+}
+static inline void nvn_exec_note(nvn_exec_info *info, const uint8_t *p, op_hdr h, size_t off) {
+    // A shortened direct draw ends just before ind. Keep longer records
+    // conservative, including captures that explicitly encode a zero ind.
+    if (h.op == OP_MULTI_DRAW || (h.op == OP_DRAW && h.size > 8 + offsetof(p_draw, ind))
+        || (h.op == OP_DRAW_IDX && h.size > 8 + offsetof(p_draw_idx, ind))) {
+        info->indirect_end = off + h.size;
+    } else if (h.op == OP_REPORT_COUNTER && h.size >= 24) {
+        uint64_t addr; memcpy(&addr, p + 16, 8);
+        nvn_exec_query(info, addr);
+    } else if (h.op == OP_REPORT_VALUE && h.size >= 8 + sizeof(p_report_value)) {
+        p_report_value v; memcpy(&v, p + 8, sizeof v);
+        nvn_exec_query(info, v.addr);
+    } else if (h.op == OP_RENDER_COND && h.size >= 8 + sizeof(p_render_cond)) {
+        p_render_cond c; memcpy(&c, p + 8, sizeof c);
+        if (c.mode < 2) { nvn_exec_query(info, c.addr); nvn_exec_query(info, c.addr + 16); }
+    }
+}
+void mtl_exec_flat(const uint8_t *bytes, size_t length, const nvn_exec_info *info);
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value);   // in-order buffer fill within the submission (OP_CLEAR_BUF)
 void mtl_exec_rest(const uint64_t *handles, int n);   // Tells which handles in this submission still follow the current handle (used by the pass lookahead across handles)
 // Present: draw the swapchain texture to the front-end CAMetalLayer (only counts when there is no window)

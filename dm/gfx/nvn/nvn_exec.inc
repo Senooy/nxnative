@@ -58,12 +58,59 @@ static inline const uint8_t *srg_replay_bindings(const uint8_t *p) {
         if (!draw_binding_op(h.op) || h.size < sizeof h || (g_mrun.n && !geo_mesh_keeps(h.op))) break;
         g_exec_cur = p;
         if (h.op == OP_DEPTH_BOUNDS) g_dbnd_ops++;
-        if (!state_op(h.op, p + 8)) break;
+        // The small setters dominate long binding runs. Use the same
+        // inline setters as the main interpreter without dispatching twice.
+        switch (g_replay_fast ? h.op : OP_END) {
+            case OP_BIND_UBO_SMALL: state_bind_ubo_small(p + 8); break;
+            case OP_BIND_UBO: state_bind_ubo(p + 8); break;
+            case OP_BIND_TEX1: state_bind_tex1(p + 8); break;
+            case OP_BIND_VBUF1: state_bind_vbuf1(p + 8); break;
+            case OP_SCISSOR: state_scissor(p + 8); break;
+            default: if (!state_op(h.op, p + 8)) return p;
+        }
         p += h.size;
     }
     return p;
 }
-void mtl_exec(const uint8_t *p) {
+// Only one replay owns the graph and report table. Keep the async
+// region strictly inside graph construction, after queue activation and
+// before the very first replayed command, including graph fallback paths.
+static void replay_ingest(const uint8_t *p, const nvn_exec_info *info) {
+    if (!info || info->count < 128 || !g_rc_reports.n || !rec_on() || g_classic || !srg_on()) {
+        srg_ingest_submission(p);
+        return;
+    }
+    static dispatch_group_t group;
+    if (!group) group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        rc_predecode(info);
+    });
+    @try {
+        srg_ingest_submission(p);
+    } @finally {
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    }
+    g_rc_nlook = info->count;
+    g_rc_ilook = 0;
+    g_rc_batches++;
+}
+
+static void mtl_exec_impl(const uint8_t *p, const nvn_exec_info *info);
+void mtl_exec(const uint8_t *p) { mtl_exec_impl(p, NULL); }
+
+// Only the queue producer can prove a command list has no jumps or
+// calls and bound its indirect suffix. Direct users and captures keep
+// the ordinary lookahead, as do redirected commands outside the list.
+void mtl_exec_flat(const uint8_t *bytes, size_t length, const nvn_exec_info *info) {
+    if (g_replay_fast && info->indirect_end < length) {
+        g_direct_begin = (uintptr_t)(bytes + info->indirect_end);
+        g_direct_end = (uintptr_t)(bytes + length);
+    }
+    mtl_exec_impl(bytes, g_replay_fast ? info : NULL);
+    g_rc_ilook = g_rc_nlook = 0;
+    g_direct_begin = g_direct_end = 0;
+}
+static void mtl_exec_impl(const uint8_t *p, const nvn_exec_info *info) {
     g_in_exec++;
     g_tess_nrun = 0;
     if (!g_state_inited) state_reset();
@@ -81,9 +128,9 @@ void mtl_exec(const uint8_t *p) {
             } else {
                 g_srg_stats.build_ns += commit_now() - started;
                 queue_take_gfx_slow();
-                srg_ingest_submission(p);
+                replay_ingest(p, info);
             }
-        } else srg_ingest_submission(p);
+        } else replay_ingest(p, info);
     }
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
     int trace = dump_all && passdump();   // Normal mode does not check the frame range per operation; the full command position is only used for the designated diagnostic frames
@@ -161,7 +208,8 @@ void mtl_exec(const uint8_t *p) {
                 break; }
             case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
                 if (rc->mode >= 2) { g_rc_skip = rc->mode == 3; PD("E %llu render enable %d", g_stat_pass, rc->mode == 2); }
-                else { uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
+                else { uint64_t x = 0, y = 0; int known = rc_value_at(rc->addr, &x, rc_hint(rc->addr));
+                    known &= rc_value_at(rc->addr + 16, &y, rc_hint(rc->addr + 16));
                     g_rc_skip = known && (rc->mode ? x == y : x != y);
                     PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                 break; }

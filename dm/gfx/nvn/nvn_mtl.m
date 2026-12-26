@@ -534,6 +534,16 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
     char th[64]; commit_thread_name(th, sizeof th);
     MLOG("[RED] slow queue commit: %.1f ms at %s on thread %s%s (#%llu)", dt / 1e6, site, th, on_feedback_q() ? ", on the feedback queue" : "", (unsigned long long)k);
 }
+static int g_replay_fast;
+int mtl_replay_fast(void) {
+    // The producer can flatten its first list before the replay worker starts.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_NVN_REPLAY_FAST");
+        g_replay_fast = !e || atoi(e) != 0;
+    });
+    return g_replay_fast;
+}
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
@@ -2023,6 +2033,7 @@ static void mtl_init_once(void) {
     const char *latency = getenv("DM_PRESENT_LATENCY");
     if (latency && atoi(latency) > 0) g_present_latency = atoi(latency);
     g_res_check_on = getenv("DM_RES_CHECK") != NULL;
+    (void)mtl_replay_fast();
     g_dev = MTLCreateSystemDefaultDevice();
     if (!g_dev) MDIE("no Metal device");
     if (!g_dev.hasUnifiedMemory) MDIE("needs a unified-memory device (zero-copy memory pools)");
@@ -3671,7 +3682,7 @@ static int g_rc_skip;   // logical queue state: a render-enable block evaluated 
 // and the page index keeps unrelated buffer updates out of the report table.
 typedef struct rc_report {
     uint64_t addr, fence, value, report_fence, gpu_epoch;
-    uint8_t known, dirty, readable, reported, report_dirty, unreliable, gpu_domain, opaque_unreliable, opaque_later, conservative;
+    uint8_t known, dirty, readable, reported, report_dirty, unreliable, gpu_domain, opaque_unreliable, opaque_later, conservative, query_tracked;
     struct rc_report *page_next, *dirty_next;
 } rc_report;
 static nvn_hmap g_rc_reports={.klen=8}, g_rc_pages={.klen=8};
@@ -3692,7 +3703,11 @@ static void rc_page_add(uint64_t page) {
     memmove(g_rc_page_order+at+1,g_rc_page_order+at,(g_rc_page_n-at)*sizeof *g_rc_page_order);
     g_rc_page_order[at]=page; g_rc_page_n++;
 }
-static rc_report *g_rc_dirty;
+// Commit dirty records in a contiguous list. Independent loads replace
+// pointer chasing through a submission's scattered report addresses.
+static rc_report **g_rc_dirty;
+static rc_report *g_rc_dirty_head;   // original intrusive list when fast replay is disabled
+static size_t g_rc_ndirty, g_rc_capacity;
 static uint64_t g_rc_gpu_epoch, g_rc_gpu_fence[2];
 static int g_rc_gpu_dirty;
 // Published after the CPU post effects land, before an event can wake a CPU writer.
@@ -3704,23 +3719,68 @@ static inline int rc_fence_done(uint64_t f) {
         || (q2_active() && f <= atomic_load_explicit(&g_rc_qcomplete[mtl_fence_mq(f)], memory_order_acquire));
 }
 static inline int rc_gpu_fences_done(void) { return rc_fence_done(g_rc_gpu_fence[0]) && rc_fence_done(g_rc_gpu_fence[1]); }
-static rc_report *rc_find(uint64_t addr) { return nvn_hm_get(&g_rc_reports,&addr); }
+// A flattened list can name thousands of reports. Resolve their stable
+// records on a CPU worker while the replay thread builds the graph. The
+// table is read-only throughout that interval. Only replay reads a value,
+// tests a fence, updates writer state or grows the table after the join.
+enum { RC_AHEAD = 12 };
+static rc_report *g_rc_look[NVN_QUERY_HINTS];
+static unsigned g_rc_nlook, g_rc_ilook;
+static uint64_t g_rc_batches;
+static inline rc_report *rc_find(uint64_t addr) { return nvn_hm_get(&g_rc_reports, &addr); }
+static void rc_predecode(const nvn_exec_info *info) {
+    for (unsigned i = 0; i < info->count; i++) g_rc_look[i] = rc_find(info->addr[i]);
+}
+// Hoisting, redirects and skipped commands can change the order. Always
+// validate the exact address, falling back for new and unpredicted entries.
+static inline rc_report *rc_hint(uint64_t addr) {
+    if (g_rc_ilook < g_rc_nlook) {
+        unsigned i = g_rc_ilook++;
+        if (i + RC_AHEAD < g_rc_nlook && g_rc_look[i + RC_AHEAD])
+            __builtin_prefetch(g_rc_look[i + RC_AHEAD], 1, 1);
+        rc_report *r = g_rc_look[i];
+        if (r && r->addr == addr) return r;
+    }
+    return NULL;
+}
 static void rc_touch(rc_report *r) {
     r->fence=0; r->gpu_epoch=g_rc_gpu_epoch;
-    if (!r->dirty) { r->dirty=1; r->dirty_next=g_rc_dirty; g_rc_dirty=r; }
+    if (r->dirty) return;
+    r->dirty = 1;
+    if (!g_replay_fast) {
+        r->dirty_next = g_rc_dirty_head;
+        g_rc_dirty_head = r;
+        return;
+    }
+    if (g_rc_ndirty == g_rc_capacity) {
+        g_rc_capacity = g_rc_capacity ? 2 * g_rc_capacity : 256;
+        g_rc_dirty = realloc_or_die(g_rc_dirty, g_rc_capacity * sizeof *g_rc_dirty, "dirty counter reports");
+    }
+    g_rc_dirty[g_rc_ndirty++] = r;
+}
+static inline void rc_stamp(rc_report *r, uint64_t fence) {
+    r->fence=fence; r->dirty=0;
+    if (r->report_dirty) { r->report_fence=fence; r->report_dirty=0; }
 }
 static void rc_commit(uint64_t fence) {
-    for (rc_report *r=g_rc_dirty,*next;r;r=next) {
-        next=r->dirty_next; r->fence=fence; r->dirty=0; r->dirty_next=NULL;
-        if (r->report_dirty) { r->report_fence=fence; r->report_dirty=0; }
+    if (g_replay_fast) {
+        for (size_t i = 0; i < g_rc_ndirty; i++) rc_stamp(g_rc_dirty[i], fence);
+        g_rc_ndirty = 0;
+    } else while (g_rc_dirty_head) {
+        rc_report *r = g_rc_dirty_head;
+        g_rc_dirty_head = r->dirty_next;
+        r->dirty_next = NULL;
+        rc_stamp(r, fence);
     }
-    g_rc_dirty=NULL;
     if (g_rc_gpu_dirty) { g_rc_gpu_fence[q2_active_sub() ? mtl_fence_mq(fence) : 0]=fence; g_rc_gpu_dirty=0; }
 }
 static uint64_t g_rc_change_gen = 1;
 static uint32_t g_rc_unaligned;
 static void rc_forget(void) {
-    g_rc_dirty=NULL; g_rc_gpu_epoch=0; g_rc_gpu_fence[0]=g_rc_gpu_fence[1]=0; g_rc_gpu_dirty=0; g_rc_unaligned=0;
+    g_rc_dirty_head = NULL;
+    free(g_rc_dirty); g_rc_dirty = NULL; g_rc_ndirty = g_rc_capacity = 0;
+    g_rc_gpu_epoch=0; g_rc_gpu_fence[0]=g_rc_gpu_fence[1]=0; g_rc_gpu_dirty=0; g_rc_unaligned=0;
+    g_rc_ilook = g_rc_nlook = 0;
     nvn_hm_clear(&g_rc_pages,NULL); nvn_hm_clear(&g_rc_reports,free);
     free(g_rc_page_order); g_rc_page_order=NULL; g_rc_page_n=g_rc_page_cap=0;
     g_rc_change_gen++;
@@ -3746,12 +3806,20 @@ static void rc_query_operand(rc_report *r) {
     if (r->opaque_unreliable) r->unreliable=1;
 }
 static void rc_note_val(uint64_t addr, int kind, uint64_t val) {
-    rc_report *r=rc_ensure(addr);
+    rc_report *r = rc_hint(addr);
+    if (!r) r = rc_ensure(addr);
     r->conservative=kind==3;   // counter kinds the host does not implement; a samples-passed result is read once it has landed (rc_value)
     // A condition compares adjacent 16-byte records. Either operand can be the
     // query; track its unreported neighbor before later explicit buffer writers.
     // Existing entries keep their own report type, pending fence and known bytes.
-    if (kind==2) { rc_query_operand(r); if (addr>=16) rc_query_operand(rc_ensure(addr-16)); rc_query_operand(rc_ensure(addr+16)); }
+    // gpu_domain is monotonic. A neighbor can itself become a report
+    // later, so only a previous report at this exact address proves both.
+    if (kind == 2 && (!g_replay_fast || !r->query_tracked)) {
+        rc_query_operand(r);
+        if (addr >= 16) rc_query_operand(rc_ensure(addr - 16));
+        rc_query_operand(rc_ensure(addr + 16));
+        r->query_tracked = 1;
+    }
     // Only timestamp, report-value, and samples-passed reports have implemented counter values.
     // Other counter kinds retain the conservative fallback after their placeholder lands.
     r->value=val; r->known=kind==1 ? 255 : 0; r->readable=kind!=3;
@@ -3769,8 +3837,8 @@ static int rc_gpu_unknown(rc_report *r) {
 }
 static uint8_t rc_source_ex(uint64_t a, unsigned n, uint8_t *out, int *unreliable, int skip_rc_ov);
 static inline uint8_t rc_source(uint64_t a, unsigned n, uint8_t *out, int *unreliable) { return rc_source_ex(a, n, out, unreliable, 0); }
-static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown at encode time
-    rc_report *r=rc_find(addr);
+static int rc_value_at(uint64_t addr, uint64_t *v, rc_report *r) {   // 0 = unknown at encode time
+    if (!r) r = rc_find(addr);
     if (r) {
         if (r->conservative) return 0;
         if (rc_gpu_unknown(r)) return 0;
@@ -3785,6 +3853,8 @@ static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown at encode tim
     if (rc_source_ex(addr,8,b,&unreliable,!g_rc_unaligned && (addr & 7)==0)!=0xff || unreliable) return 0;
     memcpy(v,b,8); return 1;
 }
+// Speculative scans (hoisting, pass planning) must not advance the replay cursor.
+static int rc_value(uint64_t addr, uint64_t *v) { return rc_value_at(addr, v, NULL); }
 // Counter records need not share a page with the buffer write. Include the previous
 // seven bytes so even an unaligned eight-byte counter crossing a page is covered.
 static rc_report *rc_containing(uint64_t addr) {
@@ -22114,13 +22184,8 @@ static inline void *pso_gen_peek(const nvn_hmap *hot, const nvn_hmap *warm, cons
     void *v = nvn_hm_get(hot, k);
     return v ? v : nvn_hm_get(warm, k);
 }
-static inline void *pso_gen_get_ex(nvn_hmap *hot, nvn_hmap *evict, nvn_hmap *warm, const void *k, int *evictable_out) {
-    void *v = nvn_hm_get(hot, k);
-    if (__builtin_expect(v != NULL, 1)) {
-        if (evictable_out) *evictable_out = nvn_hm_get(evict, k) != NULL;
-        return v;
-    }
-    v = nvn_hm_del(warm, k);
+static inline void *pso_gen_promote(nvn_hmap *hot, nvn_hmap *evict, nvn_hmap *warm, const void *k, int *evictable_out) {
+    void *v = nvn_hm_del(warm, k);
     if (v) {
         void *old = nvn_hm_put(hot, k, v);
         if (old) CFRelease(old);
@@ -22130,6 +22195,14 @@ static inline void *pso_gen_get_ex(nvn_hmap *hot, nvn_hmap *evict, nvn_hmap *war
     }
     if (evictable_out) *evictable_out = 0;
     return NULL;
+}
+static inline void *pso_gen_get_ex(nvn_hmap *hot, nvn_hmap *evict, nvn_hmap *warm, const void *k, int *evictable_out) {
+    void *v = nvn_hm_get(hot, k);
+    if (__builtin_expect(v != NULL, 1)) {
+        if (evictable_out) *evictable_out = nvn_hm_get(evict, k) != NULL;
+        return v;
+    }
+    return pso_gen_promote(hot, evict, warm, k, evictable_out);
 }
 static inline void *pso_gen_get(nvn_hmap *hot, nvn_hmap *evict, nvn_hmap *warm, const void *k) {
     return pso_gen_get_ex(hot, evict, warm, k, NULL);
@@ -26587,6 +26660,21 @@ static id<MTLRenderPipelineState> sm_amp_get(const pso_key *k, NvShader *vs, NvS
         os_unfair_lock_lock(&g_sm_amp_lock); g_sm_amp[i].ps = ps; g_sm_amp[i].done = 1; os_unfair_lock_unlock(&g_sm_amp_lock); } });
     return nil;
 }
+// Only remember a probe index, never a borrowed PSO. A resize, backward
+// shift or generation rotation simply misses: validate the live slot and
+// the entire normalized key before using the current hot table's value.
+static inline void *pso_draw_lookup(const pso_key *k) {
+    if (!g_replay_fast) return nvn_hm_get(&g_pso, k);
+    static uint32_t hints[4096];
+    uint64_t h = ((uintptr_t)k->vs >> 4) ^ ((uintptr_t)k->fs >> 3) ^ k->chmask ^ (k->blend_en << 7)
+               ^ ((uint64_t)k->cfmt[0] << 11) ^ k->dfmt ^ ((uint64_t)k->samples << 28);
+    h ^= nvn_hm_hash(k->attr, 16) ^ nvn_hm_hash(k->stream, 8)
+       ^ nvn_hm_hash((const uint8_t *)k + offsetof(pso_key, border), 8);
+    uint32_t *hint = &hints[(h * 0x9e3779b97f4a7c15ull) >> 52], slot = *hint;
+    if (slot < g_pso.cap && g_pso.vals[slot] && !memcmp(g_pso.keys + (size_t)slot * sizeof *k, k, sizeof *k))
+        return g_pso.vals[slot];
+    return nvn_hm_probe(&g_pso, k, hint);
+}
 static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias) {
     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
@@ -26597,7 +26685,7 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
     if (pm_override >= 0) k.pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && pm_override;
     if (S.rast_discard) {
         k.fsfn = DISCARD_MARK;
-        void *cached = nvn_hm_get(&g_pso, &k);
+        void *cached = pso_draw_lookup(&k);
         if (cached) return cached;
         if (nvn_hm_get(&g_pso_fail, &k)) return NULL;
         nvn_shader_pin_t pin; sh_pin_1(&pin, vs);
@@ -26617,7 +26705,8 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
           __unsafe_unretained id<MTLRenderPipelineState> h = pull_conversion(vs, &k) ? pull_pso(&k, vs, fs) : all && hybrid_on() ? hybrid_get(&k, vs, fs) : nil;
           if (h) { g_pso_pull = 1; return (__bridge void *)h; }
       } }
-    void *cached = pso_gen_get(&g_pso, &g_pso_evict, &g_pso_warm, &k);
+    void *cached = pso_draw_lookup(&k);
+    if (!cached) cached = pso_gen_promote(&g_pso, &g_pso_evict, &g_pso_warm, &k, NULL);
     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,
        (unsigned long long)nvn_hm_hash(&k, sizeof k), cached != NULL, vs->key, fs ? fs->key : "-", k.dfmt, k.sfmt, k.samples);
     if (cached) return cached;
@@ -38716,6 +38805,14 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                  (unsigned long long)atomic_load(&g_cur_frame), fs->key, g_fb_tdesc.fbmask); }
 }
 #include "nvn_indirect.inc"
+// The producer has proved that the suffix contains no indirect draw.
+// Callers, queued lookahead and redirected command lists can still supply
+// one. Keep the epoch available for later coalesced lists in that case.
+static uintptr_t g_direct_begin, g_direct_end;
+static inline void mdx_prescan_if_needed(void) {
+    uintptr_t next = (uintptr_t)g_exec_next;
+    if (g_nrest || g_ret_n || next < g_direct_begin || next >= g_direct_end) mdx_prescan();
+}
 #include "nvn_feedback.inc"
 
 static int g_skip_fs_n = -1;
@@ -40533,7 +40630,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (g_mdx_range_out) mdx = g_mdx_range_out;
         else if (!mdx_find_ex(ind, cnt, bw, i, &mdx)) mdx = mdx_run(dw, di);
         if (!mdx && !mdi_live(cnt, i)) return; }
-    else if (!g_enc && g_exec_next) mdx_prescan();   // the pass this draw opens: its multi-draws copied first (see mdx_prescan)
+    else if (!g_enc && g_exec_next) mdx_prescan_if_needed();   // the pass this draw opens: its multi-draws copied first (see mdx_prescan)
     if (di && !g_wl.on && !g_pvm.on && wide_wanted(di) && !wide_find(di)) wide_run(di);   // 8-bit indices written earlier in this submission: widened on the GPU before the render pass (see wide_run)
     // Draws that cannot draw anything (both faces culled, empty scissor) return before the render pass is opened: otherwise the render pass is already open and on TBDR the whole attachment is loaded and stored for nothing
     // (Mac character select page: 3 render passes are opened only because of such draws, all loaded, zero draws)
@@ -40607,7 +40704,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             if (srg_cs_h == 0) {
                 srg_note_hoist_fastskip();
             } else if (cshoist_on()) {
-                if (cs_hoist_try(pr, dw, di) && !g_enc && g_exec_next) mdx_prescan();   // see DM_NVN_CS_HOIST; pre-mask multi-draws after hoisted dispatches in the same open compute encoder
+                if (cs_hoist_try(pr, dw, di) && !g_enc && g_exec_next) mdx_prescan_if_needed();   // see DM_NVN_CS_HOIST; pre-mask multi-draws after hoisted dispatches in the same open compute encoder
             }
             if (!g_enc) {
                 if (srg_rp_h == 0) {
