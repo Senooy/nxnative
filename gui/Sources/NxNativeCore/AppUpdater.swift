@@ -97,7 +97,8 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
 /// and stages an atomic in-place replacement + relaunch (falling back to opening the `.dmg` when not
 /// running from a writable `.app` bundle).
 public enum AppUpdater {
-    public static let defaultReleasesURL = URL(string: "https://api.github.com/repos/seedds/nxnative/releases?per_page=10")!
+    public static let repositorySlug = "Senooy/nxnative"
+    public static let defaultReleasesURL = URL(string: "https://api.github.com/repos/\(repositorySlug)/releases?per_page=10")!
     public static let expectedBundleID = "org.nxnative.gui"
 
     /// Reads the running app's version and numeric build number from `Info.plist`.
@@ -189,7 +190,7 @@ public enum AppUpdater {
                   let downloadURL = URL(string: dlStr) else { continue }
 
             let htmlURL = (obj["html_url"] as? String).flatMap(URL.init(string:))
-                ?? URL(string: "https://github.com/seedds/nxnative/releases/tag/\(tag)")!
+                ?? URL(string: "https://github.com/\(repositorySlug)/releases/tag/\(tag)")!
             let sha = extractSHA256(digest: dmgAsset["digest"] as? String, body: body)
             let sizeBytes = (dmgAsset["size"] as? NSNumber)?.int64Value
             let publishedAt = obj["published_at"] as? String
