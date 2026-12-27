@@ -21,13 +21,33 @@ static uint64_t entry(int id_, uint64_t *dummy) {   // the pool table's entry fo
     os_unfair_lock_unlock(&g_rmu); finish();
     return v;
 }
+// Invoked only after a shader read made a new copy. Dummy walks must not
+// satisfy this check, nor may a fixture ineligible for reclamation pass it.
+static void expect_recovery(int id_) { @autoreleasepool {
+    nvn_mtl_punch_drain();
+    NvPkg *pk = tex_get(g_treg[id_].t.serial);
+    CHECK("texture was punched before recovery", pk && pk->pkg_res &&
+          (atomic_load(&pk->pkg_res->state) & PKG_RES_GUEST_PUNCHED));
+    if (!pk || !pk->pkg_res) return;
+    uint64_t before = nvn_dirty_punched_pages();
+    dm_guest_read_prepare((const void *)pk->mem, pk->size);
+    CHECK("recovered every punched page", before == nvn_dirty_punched_pages() + pk->size / getpagesize());
+    int valid = 1;
+    for (size_t k = 0; k < pk->size; k++) if (((const uint8_t *)pk->mem)[k] != 0x5a) { valid = 0; break; }
+    uint32_t both = PKG_RES_GUEST_RESIDENT | PKG_RES_GPU_RESIDENT;
+    CHECK("texture has two valid copies before eviction",
+          (atomic_load(&pk->pkg_res->state) & (both | PKG_RES_GUEST_PUNCHED)) == both && valid);
+} }
 int main(void) { @autoreleasepool {
+    // Pressure and idle sweeps below are driven by the test clock and events.
+    setenv("DM_NVN_TEX_EVICT_IDLE", "0", 1);
+    setenv("DM_NVN_GUEST_PUNCH", "1", 1);
     mtl_init();
     g_tu_manual = 1; g_tu_now = 1000;
     CHECK("small_working_set matches < 6 GB", small_working_set(5461ull << 20) && !small_working_set(6ull << 30) && !small_working_set(12124ull << 20) && !small_working_set(0));
     size_t one = 1u << 20, poolsize = NT * one; uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), poolsize)) abort(); memset(mem, 0x5a, poolsize);
     pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = poolsize, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
-    mtl_pool_add(mem, poolsize); nvn_dirty_add_range(mem, poolsize);
+    mtl_pool_add(mem, poolsize); nvn_dirty_add_pool(&pool, mem, poolsize);
     tex_t t[NT];
     for (int i = 0; i < NT; i++) {
         t[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .has_layout = 1, .serial = 88100 + (uint64_t)i, .pool = &pool, .mem = mem + (size_t)i * one, .off = (int64_t)(i * one)};
@@ -40,6 +60,8 @@ int main(void) { @autoreleasepool {
     uint64_t dummy = 0, made[NT];
     (void)entry(ID0, &dummy);
     for (int i = 0; i < NT; i++) { made[i] = entry(ID0 + i, NULL); CHECK("a read texture is made", made[i] && made[i] != dummy); }
+    // A punched guest copy alone would protect any of the three controls from eviction.
+    for (int i = 0; i < NT; i++) expect_recovery(ID0 + i);
     NvPkg *pk[NT]; __weak id<MTLTexture> copy[NT];
     for (int i = 0; i < NT; i++) { pk[i] = tex_get(t[i].serial); CHECK("uploaded as a package", [pk[i] isKindOfClass:[NvPkg class]] && pk[i]->tex && resident(pk[i]->tex)); copy[i] = pk[i]->tex; }
     pthread_mutex_lock(&g_gws_mu); gws_set((uintptr_t)t[2].mem, (uintptr_t)t[2].mem + t[2].L.size); pthread_mutex_unlock(&g_gws_mu);   // the GPU wrote texture 2's storage
@@ -52,7 +74,11 @@ int main(void) { @autoreleasepool {
     uint64_t was_n = g_evict_n;
     pk[0] = pk[1] = pk[2] = pk[3] = nil;
     atomic_store(&g_mp_want, 2);
-    mtl_sub_begin(); finish();   // the trim runs at the submission's start
+    mtl_sub_begin();   // the trim runs at the submission's start
+    // Drop the census's last package reference before this commit so the
+    // deferred texture release belongs to the fence we wait for below.
+    mp_census_drain();
+    finish();
     CHECK("one texture freed", g_evict_n == was_n + 1);
     CHECK("the idle texture's serial no longer resolves to its copy", tex_get(t[0].serial) == nil);
     CHECK("the used, GPU-written and pinned ones stay", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
@@ -68,6 +94,7 @@ int main(void) { @autoreleasepool {
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     uint64_t back = entry(ID0, NULL);
     CHECK("a read makes it again", back && back != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    expect_recovery(ID0);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     // Without memory pressure (and sweep off) nothing goes
     g_sweep_on = 0;
@@ -82,6 +109,7 @@ int main(void) { @autoreleasepool {
     CHECK("and leaves the used, GPU-written and pinned ones", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("a read makes it again", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    expect_recovery(ID0);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = old; } g_treg[ID0].used = old;
     was_n = g_evict_n; mtl_sub_begin(); finish();
@@ -94,6 +122,7 @@ int main(void) { @autoreleasepool {
     // once the texture ages past PKG_IDLE_DS while pressure remains elevated (no second OS event), pkg_sweep frees it and credits g_mp_freed/g_mp_trims.
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("reloaded for sustained-pressure check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    expect_recovery(ID0);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; } g_treg[ID0].used = g_tu_now;
     g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
@@ -120,6 +149,7 @@ int main(void) { @autoreleasepool {
     // Returning to normal (0) stops sustained pressure sweeping
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("reloaded after sustained-pressure eviction", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    expect_recovery(ID0);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     mem_pressure_event(0);
     g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
@@ -141,6 +171,7 @@ int main(void) { @autoreleasepool {
     // Sustained critical pressure sweep also uses PKG_IDLE_CRIT_DS (5 s) without waiting a full 30 s.
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("reloaded for sustained critical-cutoff check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    expect_recovery(ID0);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
     g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
@@ -157,6 +188,6 @@ int main(void) { @autoreleasepool {
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);
     mtl_tex_unpin(t[3].serial);
     for (int i = 0; i < NT; i++) { mtl_reg_tex(ID0 + i, NULL, NULL); mtl_tex_release(&t[i]); }
-    mtl_drain(); mtl_alias_drop_pool(&pool); nvn_dirty_remove_range(mem); mtl_pool_del(mem); mtl_drain(); free(mem);
+    mtl_drain(); mtl_alias_drop_pool(&pool); nvn_pkg_res_detach_range(nvn_dirty_remove_pool(&pool, mem, poolsize)); mtl_pool_del(mem); mtl_drain(); free(mem);
     printf("t_pkg_evict: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

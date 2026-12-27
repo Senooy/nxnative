@@ -207,7 +207,9 @@ static NvRayLibrary *rtp_library(NSString *name) {
         o->visNames = [visNames copy];
         o->vftBins = [NSMutableArray arrayWithCapacity:visNames.count];
     } else {
+        nvn_shader_pin_t pin; sh_pin_1(&pin, shader);
         o->pipeline = cps_new(shader->fn, &error);
+        sh_pin_end(&pin);
         if (!o->pipeline) { rtp_error("%s pipeline failed: %s", name.UTF8String, error.localizedDescription.UTF8String); return nil; }
     }
     o->bank0 = [g_dev newBufferWithLength:0x10000 options:MTLResourceStorageModeShared];
@@ -299,8 +301,10 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         if (needCompile) {
             NSError *verr = nil;
             id<MTLVisibleFunctionTable> vft = library->vft;
+            nvn_shader_pin_t pin; sh_pin_1(&pin, library->shader);
             id<MTLComputePipelineState> ps = cps_new_rt_vft(library->shader, library->libName, library->visNames, want,
                                                             library->vftBins, &library->basePipeline, &vft, &verr);
+            sh_pin_end(&pin);
             if (!ps) return rtp_error("%s visible-function pipeline failed: %s", library->libName.UTF8String, verr.localizedDescription.UTF8String);
             library->pipeline = ps;
             library->vft = vft;

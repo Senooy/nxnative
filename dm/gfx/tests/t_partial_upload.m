@@ -2,7 +2,11 @@
 // texture they replace (pkg_written in nvn_mtl.m), through the production lookup (tex_mtl): after each write every image of the texture the host returns is compared with a CPU
 // reference, and the bytes read from guest memory with those of the images whose pages the write touched. Ocarina of Time's 1800x1380x8 R16 array, written layer by layer while
 // drawn, was read whole 13 times in 6 frames (docs/reference/frame-rate.md)
+#include "../nvn/nvn_dirty.h"
+static uint64_t test_dirty_now(void);
+#define nvn_dirty_now() test_dirty_now()
 #include "../nvn/nvn_mtl.m"
+#undef nvn_dirty_now
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -47,12 +51,12 @@ static fix_t *make(int target, NVNformat format, unsigned w, unsigned h, unsigne
     memset(f->mem, 0, f->poolsize);
     f->pool = (pool_t){.magic = MAGIC('P','O','O','L'), .mem = f->mem, .size = f->poolsize, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
     f->t.pool = &f->pool; f->t.mem = (uint8_t *)f->mem + source_offset;
-    mtl_pool_add(f->mem, f->poolsize); nvn_dirty_add_range(f->mem, f->poolsize);
+    mtl_pool_add(f->mem, f->poolsize); nvn_dirty_add_pool(&f->pool, f->mem, f->poolsize);
     f->expected = malloc(f->bytes);
     return f;
 }
 static void drop(fix_t *f) {
-    mtl_tex_release(&f->t); mtl_drain(); mtl_alias_drop_pool(&f->pool); nvn_dirty_remove_range(f->mem); mtl_pool_del(f->mem); mtl_drain();
+    mtl_tex_release(&f->t); mtl_drain(); mtl_alias_drop_pool(&f->pool); nvn_pkg_res_detach_range(nvn_dirty_remove_pool(&f->pool, f->mem, f->poolsize)); mtl_pool_del(f->mem); mtl_drain();
     free(f->mem); free(f->expected); free(f->at); free(f->len); free(f->lo); free(f->hi); free(f->written); free(f);
 }
 // The game writes one image: new bytes in the reference, swizzled into the storage, its pages counted as written
@@ -109,6 +113,68 @@ static id<MTLTexture> look(fix_t *f, int whole, const char *what) {
     snprintf(label, sizeof label, "%s: every image holds the reference", what); CHECK(image && content_ok(f, image), label);
     return image;
 }
+// Interpose on the first stamp after a real GPU wait. The second layer
+// changes after the original dirty mask was computed, before the new stamp.
+static _Thread_local fix_t *during_wait;
+static _Thread_local uint64_t wait_before;
+static uint64_t test_dirty_now(void) {
+    if (during_wait && atomic_load(&g_read_v) != wait_before) {
+        fix_t *f = during_wait;
+        during_wait = NULL;
+        elsewhere(f, 0, 1);
+    }
+    return nvn_dirty_now();
+}
+static void wait_and_loss(void) {
+    g_case = "CPU upload after a storage wait";
+    fix_t *f = make(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 256, 128, 3, 1, 0);
+    for (unsigned a = 0; a < f->layers; a++) write_image(f, 0, a);
+    look(f, 1, "first upload");
+    int gpu = g_nvn_deswz_gpu;
+    g_nvn_deswz_gpu = 0;
+    mtl_sub_begin();
+    write_image(f, 0, 0);
+    pend_add((uintptr_t)f->t.mem + f->lo[1], f->len[1], 2);
+    wait_before = atomic_load(&g_read_v);
+    during_wait = f;
+    uint64_t start = mtl_upload_bytes();
+    id<MTLTexture> image = tex_mtl(&f->t);
+    CHECK(!during_wait, "second layer changed before the post-wait stamp");
+    during_wait = NULL;
+    finish();
+    g_nvn_deswz_gpu = gpu;
+    CHECK(mtl_upload_bytes() - start >= f->len[0] + f->len[1], "staging includes both modified layers");
+    CHECK(content_ok(f, image), "CPU upload includes the layer changed during the wait");
+    drop(f);
+
+    g_nvn_deswz_gpu = 0;   // keep the pool free of a persistent Metal source buffer
+    g_case = "late loss of the source of a partial upload";
+    f = make(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 256, 256, 3, 1, 0);
+    for (unsigned a = 0; a < f->layers; a++) write_image(f, 0, a);
+    mtl_sub_begin();
+    id<MTLTexture> a = tex_mtl(&f->t);
+    up_flush();
+    unsigned seq = g_up_seq;
+    write_image(f, 0, 1);
+    id<MTLTexture> b = tex_mtl(&f->t);
+    NvPkg *pk = tex_get(f->t.serial);
+    CHECK(pk && pk->pkg_res && !(atomic_load(&pk->pkg_res->state) & PKG_RES_PERMANENT), "partial copy is eligible for reclamation");
+    CHECK(a && b && a != b && seq != g_up_seq && pk && pk->part && pk->pkg_res && g_punch_pend_n >= 2,
+          "B copies layers of A in a later batch with both punches queued");
+    finish();
+    // Feedback for A arrives after the copies into B have been encoded.
+    up_record_loss(@[a]);
+    CHECK(up_is_lost(a) && !up_is_lost(b), "only A failed directly");
+    nvn_mtl_punch_drain();
+    CHECK(!(atomic_load(&pk->pkg_res->state) & PKG_RES_GUEST_PUNCHED), "indirectly lost B cannot replace good guest bytes");
+    up_lost_take(a);
+    look(f, 1, "recovery after indirect loss");
+    nvn_mtl_punch_drain();
+    CHECK(!pk->part && (atomic_load(&pk->pkg_res->state) & PKG_RES_GUEST_PUNCHED), "a new whole upload can reclaim the pages");
+    dm_guest_read_prepare(f->t.mem, f->t.L.size);
+    g_nvn_deswz_gpu = gpu;
+    drop(f);
+}
 static void run(const char *name, int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset) {
     g_case = name;
     fix_t *f = make(target, format, w, h, depth, levels, source_offset);
@@ -163,6 +229,41 @@ static void run(const char *name, int target, NVNformat format, unsigned w, unsi
     mtl_sub_begin(); id<MTLTexture> v3 = by_id(9); finish();
     CHECK(v3.parentTexture && v3.parentTexture != v1.parentTexture && g_pkg_reuploads == r0 + 1, "and takes a view of another texture in the next submission, with nothing else written since");
     CHECK(content_ok(f, v3.parentTexture), "which holds the written content");
+    if (source_offset) {
+        uint64_t f0, f1, preps; nvn_dirty_stats(&f0, &preps);
+        r0 = g_pkg_reuploads;
+        for (int i = 0; i < 16; i++) {
+            ((volatile uint8_t *)f->mem)[0]++;
+            mtl_sub_begin(); CHECK(by_id(9) == v3, "neighbour write keeps the registered view"); finish();
+        }
+        nvn_dirty_stats(&f1, &preps);
+        CHECK(g_pkg_reuploads == r0, "no upload for repeated neighbouring stores");
+        CHECK(nvn_dirty_adaptive() ? f1 - f0 <= 4 : f1 - f0 == 16, "hot shared page has bounded faults");
+        // Change just the very first texel. No other write invalidates the view.
+        ((volatile uint8_t *)f->t.mem)[0] ^= 0x55;
+        f->expected[0] ^= 0x55;
+        mtl_sub_begin(); id<MTLTexture> v4 = by_id(9); finish();
+        CHECK(v4.parentTexture != v3.parentTexture && g_pkg_reuploads == r0 + 1, "hot ID sees the real edge write");
+        CHECK(content_ok(f, v4.parentTexture) && !g_pkg_miss, "hot-edge texture has the exact expected bytes");
+        // The replay thread can update a writable edge without another fault.
+        for (int i = 0; i < 6; i++) {
+            ((volatile uint8_t *)f->mem)[0]++;
+            mtl_sub_begin(); (void)tex_mtl(&f->t); finish();
+        }
+        mtl_sub_begin();
+        id<MTLTexture> v5 = by_id(9);
+        NvPkg *hot = tex_get(f->t.serial);
+        CHECK(hot && hot->edge_deferred == nvn_dirty_adaptive(), "ID resolves the deferred edge");
+        uint64_t own0 = nvn_dirty_own_writes(), rg0 = nvn_dirty_span_gen(g_treg[9].view_span);
+        dm_guest_write_prepare(f->t.mem, 1);
+        ((uint8_t *)f->t.mem)[0] ^= 0x37;
+        f->expected[0] ^= 0x37;
+        CHECK(nvn_dirty_own_writes() != own0 && (!nvn_dirty_adaptive() || nvn_dirty_span_gen(g_treg[9].view_span) == rg0),
+              "ordered store to a deferred edge changes only the own-write clock");
+        id<MTLTexture> v6 = by_id(9);
+        finish();
+        CHECK(v6.parentTexture != v5.parentTexture && content_ok(f, v6.parentTexture) && !g_pkg_miss, "ordered host store reaches the next look in the same submission");
+    }
     mtl_reg_tex(9, NULL, NULL);
     // A dropped batch is reported after later uploads were encoded: images copied since the last whole upload are not trusted
     NvPkg *pk = tex_get(f->t.serial);
@@ -200,7 +301,10 @@ static void cost(void) {
     drop(f);
 }
 int main(void) { @autoreleasepool {
+    setenv("DM_NVN_GUEST_PUNCH", "1", 1);
+    extern void crash_install(void); crash_install();
     mtl_init();
+    wait_and_loss();
     run("R16 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 0);
     run("R16 array beside other data", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 4096);
     run("RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);

@@ -235,7 +235,11 @@ static void test_randomized_equivalence(void) {
 static void test_metal_saturation_flush_and_reuse(void) {
     setenv("DM_NVN_UB_DEFER", "1", 1);
     setenv("DM_NVN_UB_LAZY", "160", 1);
+    // The watchdog bounds the hash probes. A cold Metal compiler cache can
+    // take longer than the entire probe budget under AddressSanitizer.
+    alarm(0);
     mtl_init();
+    alarm(10);
 
     enum { LEN = 8 << 20, STRIDE = 65536, SIZE = 32768 };
     uint8_t *mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -321,6 +325,35 @@ static void test_metal_saturation_flush_and_reuse(void) {
     if (mem[STRIDE + SIZE + 16] != 0xA5) reuse_ok = 0;
     CHECK(reuse_ok, "Metal pass 2 landed exact bytes on reused pool");
 
+    // Finish the first half, gate a submission reading the second, then wrap
+    // into the idle half. At the midpoint the still-live tail must be spared.
+    id<MTLBuffer> ring = g_ubs_buf;
+    g_ubs_off = g_ubs_size;   // pass 2 has finished, start at a block boundary
+    mtl_sub_begin();
+    memset(buf, 0x39, SIZE);
+    for (unsigned i = 0; i < 16; i++) mtl_sub_update(buf, base + i * STRIDE, SIZE);
+    CHECK(!up_reuse() || ring == g_ubs_buf, "completed ring wraps without allocating");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "front half completed");
+    mtl_drain(); ring = g_ubs_buf;
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+    [g_q4 waitForEvent:gate value:1];
+    mtl_sub_begin();
+    memset(buf, 0x6a, SIZE);
+    for (unsigned i = 16; i < 32; i++) mtl_sub_update(buf, base + i * STRIDE, SIZE);
+    mtl_sub_commit();
+    mtl_sub_begin();
+    memset(buf, 0xc3, SIZE);
+    for (unsigned i = 32; i < 48; i++) mtl_sub_update(buf, base + i * STRIDE, SIZE);
+    CHECK(!up_reuse() || ring == g_ubs_buf, "writable front can be reused with the tail in flight");
+    mtl_sub_update(buf, base + 48 * STRIDE, SIZE);
+    CHECK(ring != g_ubs_buf, "a busy tail forces a fresh block");
+    gate.signaledValue = 1;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "wrapped updates completed");
+    mtl_drain();
+    int correct = 1;
+    for (unsigned i = 0; i <= 48; i++) for (unsigned j = 0; j < SIZE; j++)
+        if (mem[i * STRIDE + j] != (i < 16 ? 0x39 : i < 32 ? 0x6a : 0xc3)) correct = 0;
+    CHECK(correct, "both halves preserve exact GPU bytes across rollover");
     free(buf);
     mtl_pool_del(mem);
     munmap(mem, LEN);

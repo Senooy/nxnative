@@ -686,6 +686,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on Mac during recovery from 30 fps. [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) also acquired the same image twice in a row when entering four-player split screen ([PR #4290](https://github.com/seedds/nxnative/pull/4290)).
 - **Check:** `t_nvn` covers `2 → 3`, `3 → 2` after both `0 1 2` and `0 1 2 0 1`, `1 → 2`, recurring count changes, and brief and sustained `2 → 3` expansions.
 
+### A third guest texture borrowed a period from a two-slot snapshot ring
+
+- **Symptom:** With host-clock pacing and two snapshots, switching between two and three active guest images caused an occasional 33 ms frame at 60 fps. The GPU and the frame-step controller still reported work inside the budget.
+- **Cause:** The acquire's clock deadline followed the guest texture index alone. Enabling another texture let the guest submit up to a period early. Disabling it later made the next acquire repay the accumulated lead. The host's snapshot ring still rotated in present order throughout.
+- **Fix:** Each window records the last four release deadlines in present order. When there are fewer snapshot slots than guest textures, acquire respects both the guest texture deadline and the corresponding snapshot slot deadline. The display link, real GPU tickets and snapshot availability checks keep their existing roles. `t_pace` reproduces the expansion and contraction with 15 ms of work per frame.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Odd present intervals on the 30 Hz display link
 
 - **Symptom:** Donkey Kong Bananza ran its heavy areas at 15 fps where its GPU took about 46 ms a frame: the frames came every 66.7 ms, and the presentation thread spent 85% of its time in `nvnWindowAcquireTexture` waiting for display-link ticks.
@@ -1204,6 +1211,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Note:** with the encode thread (`DM_NVN_ENC_THREAD`) a segment's commit record is handed to it at once (`rec_publish` in `sub_cut`), not when its block of records fills. Breath of the Wild on an M2 Max (encode thread and snapshots, `DM_FPS_TARGET=120`): the frame's wait on its newest fence 12.5 ms with `DM_NVN_CUT=0`, 5.6 ms with 64, 5.35 ms with 16.
 - **Note:** MacNativeGames moved its cut to 30 draws for the first segment and 40 after (`2fa27d7`; uncapped Tears of the Kingdom in a shrine, 10.77 → 10.60 ms a frame). At this repository's 60 fps cap the size changes nothing where the GPU finishes inside the frame: Breath of the Wild outdoors on an M4 Pro (2026-10-26, the outdoor seed of the [BotW Mac routes](../../dm/games/01007EF00011E000/README.md#mac-routes), frames 3,001–5,700, cut 64) waited on its fence 0.02 ms a frame on average (`@sync_ms`), with GPU span 10.8 ms. The default stays 64; a GPU-bound device (an iPhone) is where a smaller cut could show, through `DM_NVN_CUT`.
 
+### The GPU finishes a short first segment and waits for replay
+
+- **Symptom:** Metal timestamps show a short first pass, a gap, then several expensive passes in one segment.
+- **Cause:** after one cut, replay required 1,024 more draws even when the encode thread and the GPU had already finished the first segment. A completed pass could sit on the CPU while the next one was translated.
+- **Fix:** with the default adaptive policy, `sub_cut_ready` returns to the 64-draw threshold at a pass boundary when both the deferred commit count and the queue's shared event show no pending work. Keep the 1,024-draw threshold inside a pass or while busy. Explicit `DM_NVN_CUT`, copies, merging, timestamps and the final fence follow the existing [segment rules](#submissions-handed-to-the-gpu-in-segments). `t_feedback` covers queued, executing and idle segments.
+- **Check:** `DM_NVN_GPUPROF` reports CPU start and duration for each encoder on the submit thread, in addition to Metal's GPU start and duration. Compare intervals within each timeline. Their zero points differ. For the controller's actual inputs use the [frame-step measurements](#a-40-fps-hold-never-retried-60-fps).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### A submission copied whole before its first commands could start
 
 - **Symptom:** The GPU finishes the previous frame and waits while the game thread copies the first submission of the next frame.
@@ -1328,6 +1343,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** a second table direct-mapped by 64 KB region is looked at first (`pc_slot_w` in `nvn_mtl.m`), filled and cleared with the page table. Every entry is still checked against its pool's range (`pc_holds`), so only the hit rate changes. It costs about 57 KB more thread-local memory in each thread that looks pools up.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#found-on-this-game): about 3,500 pools; the lookups were about 5 % of the replay thread on Layer 1400 (a Metal System Trace's time profile of the replay thread before these changes).
 
+### A texture change rebuilt the graphics driver constant buffer
+
+- **Symptom:** A draw changes a direct texture or uniform binding and replay rebuilds its driver constants and entire argument block.
+- **Cause:** The incremental path rejected every shader reading c0, even though direct slot bindings do not move the graphics c0 table. Every storage-buffer slot can affect that table, including slots outside the shader's reflected mask.
+- **Fix:** Allow incremental patches for ordinary graphics bindings with stable driver inputs. Storage-buffer changes anywhere in the stage and acceleration structure address changes invalidate the old table. Indirect handles, array and image views, unknown stages and changes to other driver constants retain the full encode. `t_args_gen` checks the resulting values on Metal.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Argument blocks encoded again when only a uniform buffer moved
 
 - **Symptom:** a submit thread busy in `encode_args` with few blocks reused: the per-frame TSV's `@args_enc` close to `@draws`, though most draws keep their textures and samplers.
@@ -1436,6 +1458,22 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Measured:** Ocarina of Time on a 16 GB M2 Air, parked stills, standard settings (cap 60, hold off, handheld 1440x810, no frame generation or dynamic resolution), in-run toggles (`DM_AB=240`, 20 pairs in random order): Kokiri frame p50 −1.08 ms [−1.31, −0.84], GPU p50 −1.21; Castle Town frame p50 −1.63 ms [−2.36, −1.44], GPU p50 −1.74; GPU clock lower with the change (−32 / −52 MHz), so not a clock effect. Screenshots on and off at both stills differ only within the run-to-run spread (moving characters and lights), and Metal API validation reported no errors.
 - **Open:** a buffer read of memory a heap texture wrote is not tracked (host heap textures do not share storage with pool buffers). Now enabled by default for every game (`DM_NVN_BARRIER=game`); whether No More Heroes 3's single-frame flash ([GitHub issue #4144](https://github.com/seedds/nxnative/issues/4144)) is resolved by covering pre-fragment alias reads or also involves a non-aliased pre-fragment read without `ORDER_PRIMITIVES` awaits confirmation on that game.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game).
+
+### Replay waits on scattered counter records in long draw lists
+
+- **Symptom:** Submission CPU time remains high with the Metal encode thread enabled. Profiling shows repeated report lookups, pipeline key hashing and scans for indirect draws.
+- **Cause** — The queue worker looked up each counter immediately before updating it or evaluating a condition. A samples-passed report also searched for both adjacent operands every time. The indirect prescan walked direct draws again after the producer had already decoded them.
+- **Fix** — While flattening a list, the producer records up to 8,192 counter addresses and the end of the last possible indirect draw. With the graph and encode thread enabled, a CPU task looks up at least 128 operands alongside graph construction. Replay joins it before executing the first command. Report objects have stable addresses until the table is cleared. Every hint must match the requested address. Writer state, completion and values are still checked in replay order. A dirty vector batches fence updates. The indirect prescan can skip a direct suffix only within the flattened bytes, with no pending caller or following list. A pipeline hint identifies a slot in the live hot table and requires the complete normalized key to match. The existing Metal worker retains exclusive ownership of the mutable argument tables and commit order.
+- **Check** — Compare `DM_NVN_REPLAY_FAST=0` and `1` with `DM_NVN_ENC_THREAD=1`. In `nvn_queue.inc`, `nq_cost_end` counts both producer-side flattening and queue replay. Its thread CPU and hardware counters exclude the auxiliary GCD task. Wall time includes any wait for that task. Use `t_parallel_replay --bench` for elapsed time through the encoder drain and for the two thread CPU times. The independent graph and counter work overlaps, so do not sum those times. The validation run checks individual pixels and visibility reports with placement aliases, compute writes and intervening barriers.
+- **Found on** — [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
+### Submission graph construction and pending heap stores
+
+- **Symptom:** With `DM_NVN_RG=1`, the queue thread spends more time building the graph than it saves on pass scans. The `[alias]` line can also report more heap writers than there are passes that store heap textures.
+- **Cause** — Edge insertion searched the current node's existing edges, and each candidate tile store searched subsequent nodes independently. Dynamic graphics bindings repeatedly resolved shader reflection, descriptor registrations and pool ranges. The live alias tracker counted `MTLStoreActionUnknown` as a write at encoder entry, then recorded the same attachment again after an in-pass barrier. The final store can be `DontCare`.
+- **Fix** — `nvn_rg.c` checks the resource's last edge against the open node's range. A reverse pass tracks the nearest touch by serial, intersecting address range and heap. Only a verified full overwrite of the correct level, layers and aspect can kill a store. A merged address group can preserve extra stores. `nvn_rg_exec.inc` resolves changed shader slots, checks registration notes and reuses an alias decision only within its validated pool slice. For mesh, conditional, opaque or very high fan-out work, the remaining shader accesses can conservatively read and write any storage. The next pass still sees the updated bindings. A fence still ends queue lookahead. In a planned multi-draw pass the replay loop can consume consecutive binding operations through the same state setters. An upcoming pool read can force a pending clear after the first draw. Consume matching load actions first, then land the older pre-barrier clears before opening the encoder to avoid a spill. `nvn_mtl.m` records pending placement-heap writes at store selection, after resolving both depth and stencil. A barrier inside the pass cannot discharge a future store. Sparse, buffer-backed and resolve writes retain immediate tracking.
+- **Check** — Compare `[rg]` and `[rg-prof]` over the same frame interval. Submission time includes the opcode preflight for secondary compute-only lists (`compute_only`), which need no graphics state swap or graph. `queued` counts visible subsequent lists and `reused` counts later entries served by a saved graph. `check_t_nvn_rg`, `nvn-rg-asan` and `check_t_render_graph` cover aliasing, barriers, command-list lifetimes and storage decisions.
+- **Found on** — [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
 
 ### Single-tenant recycled placement heaps triggered mid-pass alias flushes
 
@@ -1607,6 +1645,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Cause:** two. (1) Nothing was being drawn (`GPU < 0.05` vsyncs), so the late frames came from startup/load CPU work rather than scene cost, yet three of them stepped the hold up. (2) Ocarina waits for its frames outside `nvnWindowAcquireTexture`, so the host saw no pacing wait and counted the full hold (50 ms at hold 3) as frame cost; the cost never fitted `k − 1`, so no fit trial started.
 - **Fix:** general (`nvn_fstep.h`, `hle_nvn.c` `fstep_tick`): `fstep_tick` passes each frame's GPU time (`gpu_on`, `gpu`). A late frame with an idle GPU (`< FSTEP_GPU_IDLE`, 0.05 vsyncs) does not count toward the 3-late-frame step-up (`FSTEP_RUN` consecutive late frames still step up for a CPU-heavy scene with almost no GPU work). When `FSTEP_RUN` consecutive frames at a hold above `kmin` have GPU time fitting `k − 1` and no host pacing wait (`cost >= shown - FSTEP_LATE`), `nvn_fstep_unpaced` starts a probe with its own hold-off (`uhold`, doubling up to `FSTEP_UHOLD_MAX` = 60 s on failure). `t_fstep` checks both paths.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (via [PR #1971](https://github.com/seedds/nxnative/pull/1971)).
+
+### A 40 fps hold never retried 60 fps
+
+- **Symptom:** after three late frames, the 60 fps target stays at 40 fps while typical GPU times fit the shorter interval.
+- **Cause:** the longer hold includes waits outside host pacing. Its cost can exceed the shorter interval while the GPU is too fast to trigger the clock slowdown probe. Occasional GPU spikes or even a small pacing wait interrupt the [unpaced run](#late-frames-with-an-idle-gpu-stepped-the-hold-up-and-unpaced-holds-did-not-probe).
+- **Fix:** for the automatic three-tick hold at a two-tick target, `nvn_fstep_gpu_slowed` also reports when both GPU averages fit 95% of the target. After 30 samples and 30 on-time cost observations, an on-time frame with active GPU work can trigger a real trial under the existing thermal, power, grace and hold-off rules. Failed trials back off up to a minute. A selected 40 fps target stays at 40. `t_fstep` exercises both pacing paths, stalls, unavailable GPU data and sustained CPU overload.
+- **Check:** in `DM_NVN_TSV`, `@fstep_cpu_ms` is the adjusted acquire interval less host pacing, including the game's waits. `@fstep_gpu_ms` is the latest completed GPU sample available then. `@fstep_cost_ms` is their maximum. `bench.py` takes the median of paired differences for `step_gap_p50`, excluding missing GPU samples. To measure GPU idle intervals directly, check the [encoder timestamps](#the-gpu-finishes-a-short-first-segment-and-waits-for-replay).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
 
 ### Late frames at a 30 fps cap on the 30 Hz display link
 
