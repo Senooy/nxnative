@@ -6,7 +6,7 @@ name: gui-release
 
 on:
   push:
-    branches: [main]
+    branches: [perf/all-optimizations]
     paths:
       - 'gui/**'
       - 'dm/**'
@@ -27,9 +27,9 @@ on:
 permissions:
   contents: write
 
-# Drop any older in-progress release run when a newer commit arrives on main.
+# Serialize releases repository-wide so concurrent runs cannot race tag allocation or pruning.
 concurrency:
-  group: gui-release-${{ github.ref }}
+  group: gui-release
   cancel-in-progress: true
 
 defaults:
@@ -38,8 +38,8 @@ defaults:
 
 jobs:
   release-dmg:
-    name: Build and release macOS GUI (.dmg)
-    runs-on: xcode-27
+    name: Build and release macOS Launcher (.dmg)
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,9 +49,14 @@ jobs:
       - name: Run GUI unit tests
         run: swift test --package-path gui
 
-      - name: Check the GUI's privacy usage strings and bundled repo
-        # gui/-only changes skip the Tool tests (tests.yml), so the release checks build_app.sh's Info.plist and bundle_repo.py directly
-        run: python3 -m unittest dm/tools/tests/test_gui_app.py
+      - name: Set up Python 3.12 for pre-validator tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the GUI's privacy usage strings, bundled repo, and pre-validator
+        # gui/-only changes skip the Tool tests (tests.yml), so the release checks build_app.sh's Info.plist, bundle_repo.py, and inspect_game.py directly
+        run: python3 -m unittest dm/tools/tests/test_gui_app.py dm/tools/tests/test_inspect_game.py
 
       - name: Compute datetime build number
         id: version
@@ -105,9 +110,7 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           NOTES="$(cat <<EOF
-          Automated macOS GUI release for commit \`${SHORT_SHA}\`.
-
-          > **Note:** This GUI is provided as a bare-minimum alternative to the CLI (\`scripts/build_ipa_from_nsp.py\`). For fuller launchers and libraries, see the community front ends in the README.
+          Automated macOS Launcher release for commit \`${SHORT_SHA}\`.
 
           - **Version:** \`${APP_VERSION}\` (build \`${BUILD_NUMBER}\`)
           - **File:** \`$(basename "$dmg_path")\`
@@ -118,7 +121,7 @@ jobs:
           )"
           gh release create "$TAG" "$dmg_path" \
             --target "$GITHUB_SHA" \
-            --title "nxnative macOS GUI ${APP_VERSION}" \
+            --title "NxNative Launcher ${APP_VERSION}" \
             --notes "$NOTES"
 
       - name: Keep only the 10 most recent GUI DMG releases

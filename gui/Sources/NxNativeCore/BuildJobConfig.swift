@@ -61,6 +61,8 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var romfsMode: RomFSMode = .bundle
     public var shaderFiles: Bool = false
     public var prepareXcode: Bool = false
+    public var xcodeWorkspace: String = ""
+    public var gpuArch: String = ""
     public var showFPSOnIOS: Bool = true
 
     // Mac / general options
@@ -209,7 +211,9 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
             }
             if prepareXcode {
                 args.append("--prepare-xcode")
+                appendOption(&args, "--xcode-workspace", xcodeWorkspace)
             }
+            appendOption(&args, "--gpu", gpuArch)
             if !showFPSOnIOS {
                 args.append("--no-show-fps")
             }

@@ -23,6 +23,113 @@ struct AppSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    GroupBox("Environment & Build Tools") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                if state.isCheckingHealth {
+                                    ProgressView().controlSize(.small)
+                                    Text("Checking Xcode, Metal, Homebrew & Python…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if state.environmentIssueCount == 0 {
+                                    Label("All build tools ready", systemImage: "checkmark.circle.fill")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Label("\(state.environmentIssueCount) item(s) need setup", systemImage: "exclamationmark.triangle.fill")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                }
+                                Spacer()
+                                if !state.automatedRepairActions.isEmpty && !state.isRepairing {
+                                    Button("Repair All") { state.repairAll() }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                }
+                                if state.isRepairing {
+                                    Button("Cancel", role: .destructive) { state.cancelRepair() }
+                                        .controlSize(.small)
+                                } else {
+                                    Button("Re-check") { state.runHealthCheck() }
+                                        .controlSize(.small)
+                                        .disabled(state.isCheckingHealth)
+                                }
+                            }
+
+                            ForEach(state.healthChecks) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.isOK ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                        .foregroundStyle(item.isOK ? .green : .orange)
+                                    Text(item.name)
+                                        .font(.caption.weight(.semibold))
+                                        .frame(width: 115, alignment: .leading)
+                                    Text(item.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                    Spacer()
+                                    if !item.isOK, let action = item.repairAction {
+                                        Button(action.buttonTitle) {
+                                            state.performRepair([action])
+                                        }
+                                        .controlSize(.mini)
+                                        .disabled(state.isRepairing)
+                                    }
+                                }
+                            }
+
+                            if !state.repairLogs.isEmpty {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 2) {
+                                        ForEach(Array(state.repairLogs.enumerated()), id: \.offset) { _, line in
+                                            Text(line)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(height: 90)
+                                .padding(6)
+                                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                        .padding(6)
+                    }
+
+                    GroupBox("iPhone & iPad Signing") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text("Apple Team")
+                                    .font(.caption.weight(.medium))
+                                    .frame(width: 110, alignment: .leading)
+                                if state.signingTeams.isEmpty {
+                                    Text("No Apple Development Team found (sign in via Xcode › Settings › Accounts).")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Picker("Apple Team", selection: $state.selectedTeamID) {
+                                        ForEach(state.signingTeams) { team in
+                                            Text(team.label).tag(team.teamID)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                }
+                                Button("Refresh") { state.refreshIOSDevicesAndTeams() }
+                                    .controlSize(.small)
+                            }
+                            HStack(spacing: 10) {
+                                Text("Bundle ID Prefix")
+                                    .font(.caption.weight(.medium))
+                                    .frame(width: 110, alignment: .leading)
+                                TextField("com.name.nxnative", text: $state.bundleIDPrefix)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.callout.monospaced())
+                            }
+                        }
+                        .padding(6)
+                    }
+
                     GroupBox("Paths") {
                         VStack(alignment: .leading, spacing: 10) {
                             pathRow(
@@ -83,8 +190,9 @@ struct AppSettingsView: View {
                                 text: $state.defaultKeysPath,
                                 chooseDirectories: false
                             ) {
-                                if state.buildConfig.keysPath.isEmpty {
-                                    state.buildConfig.keysPath = state.defaultKeysPath
+                                state.buildConfig.keysPath = state.defaultKeysPath
+                                if !state.importBasePath.isEmpty {
+                                    state.inspectImportInputs()
                                 }
                             }
                         }

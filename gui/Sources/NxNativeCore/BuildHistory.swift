@@ -249,6 +249,31 @@ public struct BuildHistory: @unchecked Sendable {
         updateSharedBuildFolder(nil, titleID: tid)
     }
 
+    /// Returns the last recorded build folder for `titleID` (if it still exists on disk),
+    /// regardless of whether it is eligible for automatic deletion (used by Storage and Shader views).
+    public func recordedBuildFolder(titleID: String) -> URL? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return nil }
+        let candidatePath: String?
+        switch readSharedBuildFolderRecord(titleID: tid) {
+        case .present(let folder, _):
+            candidatePath = folder
+        case .invalid:
+            candidatePath = nil
+        case .noRecord:
+            candidatePath = defaults.string(forKey: Self.folderPrefix + tid)
+        }
+        guard let raw = candidatePath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: raw)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        return url
+    }
+
     /// The game's cleanable build folder paired with the config that produced it: exists as a real directory,
     /// is authorized by the current record (falling back to legacy `UserDefaults` only when no shared
     /// `last_build.json` exists), and passes `BuildFolderCleaner` live-workspace and saved-mode checks.
