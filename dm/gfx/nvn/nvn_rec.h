@@ -158,6 +158,13 @@ static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions re
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
 static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (test drain); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
 static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
+static MTLSharedEventListener *g_rx_ev_listener; static _Atomic uint64_t g_rx_ev_armed;
+static int rx_event_wake_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_RX_EVENT_WAKE"); v = !(e && !strcmp(e, "0"));
+        if (!v) MLOG("DM_NVN_RX_EVENT_WAKE=0: encode thread polls rx_inflight() every 50 us"); }
+    return v;
+}
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int rx_merge_on(void) {
@@ -414,7 +421,28 @@ static void *rec_thread(void *arg) {
     for (;;) {
         pthread_mutex_lock(&g_rb_mu);
         while (!g_rb_head) {
-            if (g_rx_npend) {   // held commits and nothing more to encode: a short wait for the next submission while the GPU still has work (looked at every 50 us), then they go
+            if (g_rx_npend) {   // held commits and nothing more to encode: wake immediately on g_rx_ev completion (50 us fallback poll), then flush
+                if (rx_event_wake_on() && g_rx_ev && !rx_need_flush() && rx_inflight() >= rx_hold_limit()) {
+                    uint64_t seq = atomic_load_explicit(&g_rx_seq, memory_order_acquire);
+                    uint64_t lim = rx_hold_limit();
+                    uint64_t target = seq >= lim ? seq - lim + 1 : 0;
+                    if (target && target > atomic_load_explicit(&g_rx_ev_armed, memory_order_relaxed)) {
+                        if (!g_rx_ev_listener) {
+                            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+                            g_rx_ev_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("dm.rx.wake", attr)];
+                        }
+                        atomic_store_explicit(&g_rx_ev_armed, target, memory_order_relaxed);
+                        id<MTLSharedEvent> ev = g_rx_ev;
+                        pthread_mutex_unlock(&g_rb_mu);
+                        [ev notifyListener:g_rx_ev_listener atValue:target block:^(id<MTLSharedEvent> e2, uint64_t v2) {
+                            (void)e2; (void)v2;
+                            pthread_mutex_lock(&g_rb_mu);
+                            if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
+                            pthread_mutex_unlock(&g_rb_mu);
+                        }];
+                        pthread_mutex_lock(&g_rb_mu);
+                    }
+                }
                 for (int k = 0; k < 9 && !g_rb_head && !rx_need_flush() && rx_inflight() >= rx_hold_limit(); k++) { struct timespec ts = {0, 50000}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
                 if (g_rb_head) break;
                 g_rb_busy = 1; pthread_mutex_unlock(&g_rb_mu);
@@ -428,12 +456,14 @@ static void *rec_thread(void *arg) {
         pthread_mutex_unlock(&g_rb_mu);
         nvn_rt_tick(rt);
         @autoreleasepool {
+            int ev_wake = rx_event_wake_on(), step = 0;
             const uint64_t *p = b->w, *end = b->w + b->n;
             while (p < end) {
                 uint64_t hdr = *p++;
                 uint32_t op = (uint32_t)(hdr & 0xffffu), nobj = (uint32_t)((hdr >> 16) & 0xffffu), nargs = (uint32_t)(hdr >> 32);
                 rec_exec(op, nobj, p);
                 p += nargs;
+                if (ev_wake && __builtin_expect(g_rx_npend, 0) && ((++step & 15) == 0 || p >= end) && (atomic_load(&g_rx_drain) || rx_inflight() < rx_hold_limit())) rx_flush();
             }
         }
         pthread_mutex_lock(&g_rb_mu);
@@ -451,6 +481,15 @@ static void rec_publish(void) {
     g_rb_cur->next = NULL; if (g_rb_tail) g_rb_tail->next = g_rb_cur; else g_rb_head = g_rb_cur; g_rb_tail = g_rb_cur; g_rb_cur = NULL;
     if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
     pthread_mutex_unlock(&g_rb_mu);
+}
+static int rec_eager_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_NVN_REC_EAGER"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+static void rec_publish_idle(void) {
+    if (!rec_on() || !rec_eager_on() || !g_rb_cur || g_rb_cur->n < 256 || rx_work_pending()) return;
+    rec_publish();
 }
 static __attribute__((noinline, cold)) uint64_t *rec_put_slow(uint32_t op, uint32_t nobj, uint32_t nargs) {
     uint32_t need = 1u + nargs;

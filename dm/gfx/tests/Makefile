@@ -1047,6 +1047,13 @@ check_t_rt_recycle: t_rt_recycle
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_rt_recycle
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_rt_recycle
 	DM_NVN_RT_RECYCLE=0 MTL_DEBUG_LAYER=1 ./t_rt_recycle
+t_purgeable_residency: $(OBJ_DIR)/t/t_purgeable_residency.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_purgeable_residency
+check_t_purgeable_residency: t_purgeable_residency
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_purgeable_residency
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_purgeable_residency
+	DM_NVN_PURGEABLE=0 DM_NVN_GMEM_PRUNE=0 MTL_DEBUG_LAYER=1 ./t_purgeable_residency
 t_pkg_spare: $(OBJ_DIR)/t/t_pkg_spare.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pkg_evict: $(OBJ_DIR)/t/t_pkg_evict.m.o $(MTL_T_OBJ)
@@ -1489,6 +1496,114 @@ t_yaz0_asan: t_yaz0.c ../tools/yaz0.c
 yaz0-asan: t_yaz0_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_yaz0_asan
 
+# Rotating scratch render-target recycling & small_working_set (8 GB / iOS) memory-cap regression test
+t_rt_churn_memcap: $(OBJ_DIR)/t/t_rt_churn_memcap.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rt_churn_memcap
+check_t_rt_churn_memcap: t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_churn_memcap
+
+# First-draw fullscreen MTLLoadActionDontCare, explicit NVN DiscardColor/DiscardDepthStencil, and sb_ro read-only SSBO store elision
+t_load_dc: $(OBJ_DIR)/t/t_load_dc.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_load_dc
+check_t_load_dc: t_load_dc
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_load_dc
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_load_dc
+
+# Render-pass hazard matrix (same-submission overwrite StoreActionDontCare vs preservation, and lazy-clear survival vs landing)
+t_rg_hazards: $(OBJ_DIR)/t/t_rg_hazards.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rg_hazards
+check_t_rg_hazards: t_rg_hazards
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game DM_NVN_ENC_THREAD=0 ./t_rg_hazards
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game DM_NVN_ENC_THREAD=1 ./t_rg_hazards
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full DM_NVN_ENC_THREAD=0 ./t_rg_hazards
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full DM_NVN_ENC_THREAD=1 ./t_rg_hazards
+
+# GPU TBDR/VRS/unwritten-color/alias-scope/encode_args_patch_delta regression & adversarial suite
+t_phase2_gpu: $(OBJ_DIR)/t/t_phase2_gpu.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_phase2_gpu
+check_t_phase2_gpu: t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=1 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=2 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+	DM_NVN_MEMORYLESS=1 DM_NVN_LOSSY_RT=1 DM_NVN_VRS=2 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_phase2_gpu
+
+# NvPkg atomic guest punch, async-signal-safe fault resurrection, syscall read guard, Finalize RW reclaim, swizzle roundtrips
+t_pkg_punch: $(OBJ_DIR)/t/t_pkg_punch.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pkg_punch
+check_t_pkg_punch: t_pkg_punch
+	MTL_DEBUG_LAYER=1 ./t_pkg_punch
+
+# Fault tests install the same SIGBUS/SIGSEGV handler as the host.
+t_dirty_race_asan: t_dirty_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_H)
+	clang $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ t_dirty_race.c ../../host/crash.c
+MEMORY_MTL = t_partial_upload t_pkg_evict t_purgeable_residency t_res_commit t_ubd_pf t_upload_slots
+MEMORY_NOHLE = t_parallel_replay t_pkg_punch t_render_graph
+$(addsuffix _asan,$(MEMORY_MTL)): %_asan: $(OBJ_DIR)/asan-ng/t/%.m.o $(MTL_T_ASAN_NG_OBJ)
+	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -o $@ $^ $(FW)
+$(addsuffix _asan,$(MEMORY_NOHLE)): %_asan: $(OBJ_DIR)/asan-ng/t/%.m.o $(MTL_T_ASAN_NG_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -o $@ $^ $(FW)
+.PHONY: nvn-memory-asan
+nvn-memory-asan: t_dirty_race_asan t_nvn_rg_asan $(addsuffix _asan,$(MEMORY_MTL) $(MEMORY_NOHLE))
+	@set -e; for t in $^; do MTL_DEBUG_LAYER=1 ASAN_OPTIONS=use_sigaltstack=0:handle_segv=0:handle_sigbus=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$$t; done
+
+t_dirty_race_tsan: t_dirty_race.c ../nvn/nvn_dirty.c ../../host/crash.c ../nvn/nvn_dirty.h $(GAME_H)
+	clang $(CFLAGS) -fsanitize=thread -o $@ t_dirty_race.c ../../host/crash.c
+$(addsuffix _tsan,$(MEMORY_MTL)): %_tsan: $(OBJ_DIR)/tsan/t/%.m.o $(MTL_T_TSAN_OBJ)
+	clang $(TSAN_OBJ_FLAGS) -o $@ $^ $(FW)
+$(addsuffix _tsan,$(MEMORY_NOHLE)): %_tsan: $(OBJ_DIR)/tsan/t/%.m.o $(MTL_T_TSAN_NOHLE_OBJ)
+	clang $(TSAN_OBJ_FLAGS) -o $@ $^ $(FW)
+.PHONY: nvn-memory-tsan
+nvn-memory-tsan: t_dirty_race_tsan t_nvn_rg_tsan $(addsuffix _tsan,$(MEMORY_MTL) $(MEMORY_NOHLE))
+	@set -e; for t in $^; do MTL_DEBUG_LAYER=1 TSAN_OPTIONS=use_sigaltstack=0:handle_segv=0:handle_sigbus=0:halt_on_error=1:abort_on_error=0 ./$$t; done
+
+# Axe 1 (shader & archive RAM reduction): lazy c1_store, WarmShaderMeta parity, NvShader LRU + re-hydration, encode_args with ae==nil, side-fn reset, shared fn refcounting, DMArchLazy LRU, DM_MSL_IMG_DONTNEED guard
+t_shader_lru: $(OBJ_DIR)/t/t_shader_lru.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_shader_lru
+check_t_shader_lru: t_shader_lru
+	MTL_DEBUG_LAYER=1 ./t_shader_lru
+
+# Pure-C Submission Render Graph engine (dm/gfx/nvn/nvn_rg.c): CPU unit tests + ASan/UBSan
+t_nvn_rg: t_nvn_rg.c ../nvn/nvn_rg.c ../nvn/nvn_rg.h ../nvn/nvn_replay_ctx.h
+	clang -O2 -g -Wall -Wextra -Werror -o $@ t_nvn_rg.c ../nvn/nvn_rg.c
+.PHONY: check_t_nvn_rg
+check_t_nvn_rg: t_nvn_rg
+	./t_nvn_rg
+t_nvn_rg_asan: t_nvn_rg.c ../nvn/nvn_rg.c ../nvn/nvn_rg.h ../nvn/nvn_replay_ctx.h
+	clang -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ t_nvn_rg.c ../nvn/nvn_rg.c
+t_nvn_rg_tsan: t_nvn_rg.c ../nvn/nvn_rg.c ../nvn/nvn_rg.h ../nvn/nvn_replay_ctx.h
+	clang -O1 -g -Wall -Wextra -Werror -fsanitize=thread -o $@ t_nvn_rg.c ../nvn/nvn_rg.c
+.PHONY: nvn-rg-asan
+nvn-rg-asan: t_nvn_rg_asan
+	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_nvn_rg_asan
+
+# Submission Render Graph Metal 4 GPU regression & adversarial suite (Chantier 2: TBDR, fs_ov, mixed hoist, ResourceAlias, fb_pool_depth)
+t_render_graph: $(OBJ_DIR)/t/t_render_graph.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_render_graph
+check_t_render_graph: t_render_graph
+	MTL_DEBUG_LAYER=1 DM_NVN_RG=1 DM_NVN_ENC_THREAD=0 ./t_render_graph
+	MTL_DEBUG_LAYER=1 DM_NVN_RG=1 DM_NVN_ENC_THREAD=1 ./t_render_graph
+	MTL_DEBUG_LAYER=1 DM_NVN_RG=0 DM_NVN_ENC_THREAD=0 ./t_render_graph
+	MTL_DEBUG_LAYER=1 DM_NVN_RG=0 DM_NVN_ENC_THREAD=1 ./t_render_graph
+	MTL_DEBUG_LAYER=1 DM_NVN_RG=1 DM_NVN_ENC_THREAD=0 DM_NVN_CS_HOIST=0 ./t_render_graph
+
+t_parallel_replay: $(OBJ_DIR)/t/t_parallel_replay.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_parallel_replay
+check_t_parallel_replay: t_parallel_replay
+	@set -e; for rg in 0 1; do \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=0 DM_NVN_REPLAY_FAST=1 ./t_parallel_replay; \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=1 DM_NVN_REPLAY_FAST=0 ./t_parallel_replay; \
+		MTL_DEBUG_LAYER=1 DM_NVN_RG=$$rg DM_NVN_ENC_THREAD=1 DM_NVN_REPLAY_FAST=1 ./t_parallel_replay; \
+	done
+
 .PHONY: clean
 clean:
-	rm -rf build
+	rm -rf build t_nvn_rg t_render_graph t_parallel_replay $(foreach mode,asan tsan,$(addsuffix _$(mode),t_nvn_rg t_dirty_race $(MEMORY_MTL) $(MEMORY_NOHLE)))

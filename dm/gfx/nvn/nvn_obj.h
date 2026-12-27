@@ -3,9 +3,12 @@
 // State objects (Blend / Color / ... 4–0x18 bytes) are small structs the game copies by value; their layout is packed in place with bit-fields.
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include "nvn.h"
 #include "nvn_tex.h"
+#include "nvn_pace.h"
 #include "dmsh_abi.h"   // the shader library ABI shared with the shader build (DMSH_SEPTEX_SLOT0)
 #include "nvn_accel.h"
 #include "nvn_raytrace.h"
@@ -78,7 +81,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; int32_t nactive; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval; uint8_t lru[4]; int32_t crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; lru: texture indices from least to most recently acquired; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
+typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval; uint8_t lru[4]; int32_t crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; nvn_pace_history snap_avail; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; lru: texture indices from least to most recently acquired; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
 FITS(win_t, NVNwindow);
 
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), and the list that strings a recording's pieces together into its control memory
@@ -181,7 +184,7 @@ enum {
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
     OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC, OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_BIND_UBO_SMALL, OP_BIND_VBUF1, OP_DRAW_TEX, OP_ALPHA_REF, OP_PUSH_CONST, OP_DLSS, OP_MULTI_DRAW, OP_WAIT_EVENT, OP_WAIT_SYNC, OP_PATCH_SIZE, OP_LINE_WIDTH,
-    OP_AS_BUILD, OP_AS_COPY, OP_BIND_AS, OP_RT_DISPATCH, OP_DEPTH_BOUNDS, OP_REPORT_VALUE, OP_COUNT_
+    OP_AS_BUILD, OP_AS_COPY, OP_BIND_AS, OP_RT_DISPATCH, OP_DEPTH_BOUNDS, OP_REPORT_VALUE, OP_DISCARD_COLOR, OP_DISCARD_DS, OP_COUNT_
 };
 // Payload (immediately follows op_hdr)
 typedef struct {
@@ -199,6 +202,8 @@ typedef struct {
 } p_multi_draw;
 typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;
 typedef struct { int32_t index, mask; float rgba[4]; } p_clear_color;
+typedef struct { int32_t index; } p_discard_color;
+typedef struct { uint32_t pad; } p_discard_ds;
 typedef struct { uint64_t h; NVNdrawTextureRegion d, s; } p_draw_tex;   // nvnCommandBufferDrawTexture: texture handle, destination (pixels) and source (texels) regions
 typedef struct { int32_t mode, pad; uint64_t addr; } p_render_cond;   // mode 0 / 1: SetRenderEnableConditional (render if the 64-bit counters at addr and addr + 16 are equal / not equal), 2 / 3: SetRenderEnable(true / false)
 typedef struct { float depth; int32_t depth_mask, stencil, stencil_mask; } p_clear_ds;
@@ -317,6 +322,45 @@ typedef struct { int32_t on; } p_rast_discard;
 
 // Entry point of the Metal replay layer (nvn_mtl.m): replays a set of command handles into the current submission
 void mtl_exec(const uint8_t *handle);
+// Collected by the sole producer while flattening the command list.
+// No guest data or live renderer state is read. The queue owns the
+// addresses until it retires the node. Missing hints cost only a lookup.
+enum { NVN_QUERY_HINTS = 8192 };
+typedef struct {
+    size_t indirect_end;
+    uint64_t *addr;
+    unsigned count, capacity;
+} nvn_exec_info;
+int mtl_replay_fast(void);
+static inline void nvn_exec_query(nvn_exec_info *info, uint64_t addr) {
+    if (info->count == NVN_QUERY_HINTS) return;
+    if (info->count == info->capacity) {
+        if (!info->capacity && !mtl_replay_fast()) return;
+        unsigned cap = info->capacity ? 2 * info->capacity : 64;
+        uint64_t *buf = (uint64_t *)realloc(info->addr, cap * sizeof *buf);
+        if (!buf) return;
+        info->addr = buf; info->capacity = cap;
+    }
+    info->addr[info->count++] = addr;
+}
+static inline void nvn_exec_note(nvn_exec_info *info, const uint8_t *p, op_hdr h, size_t off) {
+    // A shortened direct draw ends just before ind. Keep longer records
+    // conservative, including captures that explicitly encode a zero ind.
+    if (h.op == OP_MULTI_DRAW || (h.op == OP_DRAW && h.size > 8 + offsetof(p_draw, ind))
+        || (h.op == OP_DRAW_IDX && h.size > 8 + offsetof(p_draw_idx, ind))) {
+        info->indirect_end = off + h.size;
+    } else if (h.op == OP_REPORT_COUNTER && h.size >= 24) {
+        uint64_t addr; memcpy(&addr, p + 16, 8);
+        nvn_exec_query(info, addr);
+    } else if (h.op == OP_REPORT_VALUE && h.size >= 8 + sizeof(p_report_value)) {
+        p_report_value v; memcpy(&v, p + 8, sizeof v);
+        nvn_exec_query(info, v.addr);
+    } else if (h.op == OP_RENDER_COND && h.size >= 8 + sizeof(p_render_cond)) {
+        p_render_cond c; memcpy(&c, p + 8, sizeof c);
+        if (c.mode < 2) { nvn_exec_query(info, c.addr); nvn_exec_query(info, c.addr + 16); }
+    }
+}
+void mtl_exec_flat(const uint8_t *bytes, size_t length, const nvn_exec_info *info);
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value);   // in-order buffer fill within the submission (OP_CLEAR_BUF)
 void mtl_exec_rest(const uint64_t *handles, int n);   // Tells which handles in this submission still follow the current handle (used by the pass lookahead across handles)
 // Present: draw the swapchain texture to the front-end CAMetalLayer (only counts when there is no window)
@@ -366,7 +410,7 @@ void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b);
 int mtl_link_tick(uint64_t n, double *target, double *lead_ms, int *ticks, double *gap_ms);   // the display-link tick that took the n-th present (0 = none: no display link, or not taken yet)
 int mtl_present_queue_ms(uint64_t n, double *ms);   // from the n-th present's commit to its command buffer's GPU start (0 = not known yet)
 int mtl_link_stalled(void);   // the display link is silent (background, occluded window, a stall) and queued frames are dropped instead of shown
-int mtl_snap_on(void); uint64_t mtl_snap_acquire_wait(void); int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns); int mtl_snap_acquire_ready(void); int mtl_present_screen_ready(void);   // present snapshots (DM_PRESENT_SNAP): on, acquire's wait for ring capacity (returns ns spent pacing / 0 on timeout), and non-blocking readiness checks
+int mtl_snap_on(void); unsigned mtl_snap_capacity(void); uint64_t mtl_snap_acquire_wait(void); int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns); int mtl_snap_acquire_ready(void); int mtl_present_screen_ready(void);   // present snapshots (DM_PRESENT_SNAP): on, acquire's wait for ring capacity (returns ns spent pacing / 0 on timeout), and non-blocking readiness checks
    // Actual presentation time (seconds) of the n-th present (counted from 1); 0 = not ready, −1 = dropped
 // Texture release (at Finalize)
 void mtl_tex_init(const tex_t *t);      // TextureInitialize: the serial belongs to a live texture object until mtl_tex_release

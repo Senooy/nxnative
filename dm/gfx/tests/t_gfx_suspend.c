@@ -15,7 +15,7 @@ static int observed_mutex_lock(pthread_mutex_t *mutex);
 #define mtl_queue_activate test_queue_activate
 #define mtl_set_queue_origin_lower_left test_queue_origin
 #define mtl_exec_rest test_exec_rest
-#define mtl_exec test_exec
+#define mtl_exec_flat test_exec_flat
 #define mtl_set_frame test_set_frame
 #define mtl_suspend_drain test_drain
 #define mtl_arch_save test_arch_save
@@ -27,7 +27,7 @@ static int observed_mutex_lock(pthread_mutex_t *mutex);
 #undef mtl_queue_activate
 #undef mtl_set_queue_origin_lower_left
 #undef mtl_exec_rest
-#undef mtl_exec
+#undef mtl_exec_flat
 #undef mtl_set_frame
 #undef mtl_suspend_drain
 #undef mtl_arch_save
@@ -40,7 +40,7 @@ uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // t
 
 static dispatch_semaphore_t preparing, second_waiting, finish_prepare, prepared, suspended, returned, committed;
 static __thread int second_submit;
-static _Atomic int prepares, commits, drains;
+static _Atomic int prepares, replays, commits, drains;
 static _Atomic int hold_suspend;
 static dispatch_semaphore_t drain_started, drain_release, archive_started, archive_release;
 static int inflight_in_prepare, host_work_in_prepare, inflight_at_serial_wait, host_work_at_serial_wait;
@@ -67,7 +67,11 @@ uint64_t test_sub_commit(void) { atomic_fetch_add(&commits, 1); dispatch_semapho
 void test_queue_activate(uint64_t serial) { (void)serial; }
 void test_queue_origin(int on) { (void)on; }
 void test_exec_rest(const uint64_t *handles, int count) { (void)handles; (void)count; }
-void test_exec(const uint8_t *commands) { (void)commands; }
+void test_exec_flat(const uint8_t *commands, size_t length, const nvn_exec_info *info) {
+    // Both fixtures submit a single BEGIN followed by the queue's END.
+    if (commands && length == 2 * sizeof(op_hdr) && !info->count && !info->indirect_end)
+        atomic_fetch_add(&replays, 1);
+}
 void test_set_frame(uint64_t frame) { (void)frame; }
 void test_drain(void) {
     atomic_fetch_add(&drains, 1);
@@ -156,6 +160,7 @@ int main(void) {
     if (!reached(committed, "the released continuation commits after resume")) return 1;
     h_nvnQueueFinish(&queues[0]);
     CHECK("exactly the three intended command prefixes committed", atomic_load(&commits) == 3);
+    CHECK("all three flattened prefixes reached the replay stub", atomic_load(&replays) == 3);
     CHECK("resume leaves the graphics gate balanced", g_inflight_api == 0);
 
     drain_started = dispatch_semaphore_create(0); drain_release = dispatch_semaphore_create(0);

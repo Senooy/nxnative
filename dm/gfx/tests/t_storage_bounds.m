@@ -70,12 +70,14 @@ static binding bind_span(uint64_t addr, uint64_t size, uint64_t later) {
     if (addr && mtl_gpu_addr(addr, 1, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
     else { b.buf = dummy_buf(); b.off = 0; sblen_put(t, &rb, nil, 0); }
     b.before = t[2 * SLOT]; b.total = t[2 * SLOT + 1];
+    // The test kernel also binds the later run. Its first lookup can promote a
+    // candidate pool, so resolve it before sbuf_sparse snapshots the generation.
+    if (later && mtl_addr(later, 4, &mb, &mo)) b.later = (__bridge id<MTLBuffer>)mb;
     if (sbuf_sparse(t, &rb, addr, size, (b.total - b.before) * 4ull)) {
         uint32_t *words = t + 2 * DMSH_SBLEN_SLOTS + 4 * SLOT;
         uint64_t address = words[0] | (uint64_t)words[1] << 32;
         for (int i = 0; i < SBUF_MAPS; i++) if (g_sbuf_maps[i].pages.gpuAddress == address) b.pages = g_sbuf_maps[i].pages;
     }
-    if (later && mtl_addr(later, 4, &mb, &mo)) b.later = (__bridge id<MTLBuffer>)mb;
     b.table = [g_dev newBufferWithBytes:t length:sizeof t options:MTLResourceStorageModeShared];
     return b;
 }

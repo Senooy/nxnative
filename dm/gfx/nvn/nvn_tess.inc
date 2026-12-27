@@ -355,7 +355,7 @@ static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, c
     if (!pr || pr->sh[2] || prog_swrites(pr)) return 0;
     if (dw ? (dw->ind || dw->mdi_cnt) : (di->ind || di->mdi_cnt)) return 0;
     NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
-    if (!vs || !vs->geo_fn || !hs || !hs->tess_ok || !ds || !ds->tess_ok) return 0;
+    if (!sh_has_geo_cap(vs) || !hs || !hs->tess_ok || !ds || !ds->tess_ok) return 0;
     uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
     uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
     if (md & 0x30u) return 0;
@@ -541,7 +541,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
     p_draw dwl = dw0 ? *dw0 : (p_draw){0}; p_draw_idx dil = di0 ? *di0 : (p_draw_idx){0};   // an indirect draw's arguments go into these copies
     const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;
-    if (!vs || !vs->geo_fn) { tess_refuse(pr, dw, di, "no vertex capture entry"); return; }
+    if (!sh_has_geo_cap(vs)) { tess_refuse(pr, dw, di, "no vertex capture entry"); return; }
     if (!hs || !hs->tess_ok || !ds || !ds->tess_ok) { tess_refuse(pr, dw, di, "hull or domain not rewritten for replay (dmsh_tess.py)"); return; }
     // Resolve effective tessellation mode with NVN2 precedence (sdk+0x693fb4): domain > hull > OpenGL default (triangles, equal, ccw)
     uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
@@ -590,7 +590,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     if (pr->sh[2]) {
         uint64_t per = geo_gpu_kernels(pr, &ggs, &greader);
         if (!per || !(gpack = geo_pack_psos())) { tess_refuse(pr, dw, di, "geometry shader after the domain: no triangle kernel"); return; }
-        if (!ds->geo_fn) { tess_refuse(pr, dw, di, "geometry shader after the domain: the domain has no capture entry"); return; }
+        if (!sh_has_geo_cap(ds)) { tess_refuse(pr, dw, di, "geometry shader after the domain: the domain has no capture entry"); return; }
         uint64_t gcap = ((256ull << 20) - (64u << 10)) / per / 2;
         if (gcap < lcap) lcap = (uint32_t)gcap;
         if (!lcap) { tess_refuse(pr, dw, di, "geometry shader after the domain: scratch"); return; }

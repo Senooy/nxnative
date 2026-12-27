@@ -112,11 +112,11 @@ static void empty_stream_contract(void) {
     S.vbuf[3]=(NVNbufferRange){1,0};S.vbuf[4]=(NVNbufferRange){0x1000,0};
     geo_access a=geo_access_of(pr,nil);
     EXPECT("empty streams are no unknown access",0,a.unknown);EXPECT("empty streams add no range",0,a.n);
-    static csh_rng r[CSH_RN];int n=0;p_draw d={.count=1,.instances=1};
-    EXPECT("a draw with empty streams can move compute past it",1,csh_draw_reads(pr,&d,NULL,r,&n));EXPECT("its list holds no empty stream",0,n);
+    static csh_rng r[CSH_RN];int n=0,pool_rd=0;p_draw d={.count=1,.instances=1};
+    EXPECT("a draw with empty streams can move compute past it",1,csh_draw_reads(pr,&d,NULL,r,&n,&pool_rd));EXPECT("its list holds no empty stream",0,n);
     S.vbuf[5]=(NVNbufferRange){0x2000,64};a=geo_access_of(pr,nil);n=0;
     EXPECT("a stream with data stays a known range",1,a.n==1&&!a.unknown);
-    EXPECT("a stream with data stays listed",1,csh_draw_reads(pr,&d,NULL,r,&n)&&n==1);
+    EXPECT("a stream with data stays listed",1,csh_draw_reads(pr,&d,NULL,r,&n,&pool_rd)&&n==1);
     state_reset();
 }
 enum { DEP_STORAGE, DEP_UNIFORM, RUN_EMPTY_STREAM, NORUN_UNALIGNED_STREAM };

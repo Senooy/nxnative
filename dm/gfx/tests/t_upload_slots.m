@@ -77,5 +77,28 @@ int main(void) { @autoreleasepool {
     CHECK("retained memory stays within 192 MiB", retained <= 6u * UP_BLOCK_SIZE);
     CHECK("oversized upload did not become persistent", g_up_block == nil);
     printf("t_upload_slots: %d checks, %d failed; staging allocations %llu, retained %zu MiB\n", checks, failed, (unsigned long long)g_up_blocks_new, retained >> 20);
+    // Separate completed batches exercise the opposite of the gated case.
+    // The allocator rotates, but the same private block can stay resident.
+    for (unsigned i = 0; i < 3; i++) {
+        up_idle_drop(&g_up_slot_blk[i]); up_idle_drop(&g_up_slot_over[i]);
+        g_up_slot_want[i] = 0;
+    }
+    res_commit();
+    uint64_t alloc0 = g_up_blocks_new, commit0 = g_rs_commits, moves0 = g_up_moves;
+    size_t small = EDGE * 2;
+    memset(output.contents, 0, BYTES);
+    for (unsigned i = 0; i < 9; i++) {
+        batch(i, &small, 1, input, output);
+        up_wait_zero(&g_up_pending, WS_UPALLOC);
+        size_t at = i * RANGES * 2 * EDGE;
+        CHECK("completed slot copy has exact bytes", !memcmp((char *)input.contents + at, (char *)output.contents + at, small));
+    }
+    size_t total = atomic_load(&g_up_slot_held_bytes);
+    CHECK("isolated uploads reuse a completed block", g_up_blocks_new - alloc0 == (up_reuse() ? 1 : 3));
+    CHECK("only new staging allocations need a commit", g_rs_commits - commit0 == (up_reuse() ? 1 : 3));
+    CHECK("moving a block leaves no duplicate owner", total == (up_reuse() ? 1 : 3) * UP_SLOT_BLOCK);
+    printf("isolated uploads: %llu allocations, %llu commits, %llu transfers, %zu MiB held, %d failed\n",
+           (unsigned long long)(g_up_blocks_new - alloc0), (unsigned long long)(g_rs_commits - commit0),
+           (unsigned long long)(g_up_moves - moves0), total >> 20, failed);
     return failed != 0;
 } }

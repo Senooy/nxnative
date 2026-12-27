@@ -16,6 +16,18 @@ static inline uint64_t nvn_hm_hash(const void *k, uint32_t len) {
     return h;
 }
 static inline void nvn_hm_init(nvn_hmap *m, uint32_t klen) { memset(m, 0, sizeof *m); m->klen = klen; }
+// A caller caching a probe position must recheck the full key and
+// current capacity after any mutation. A miss leaves the hint unchanged.
+static inline void *nvn_hm_probe(const nvn_hmap *m, const void *k, uint32_t *slot) {
+    if (!m->n) return NULL;
+    for (uint32_t i = (uint32_t)nvn_hm_hash(k, m->klen) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+        if (!m->vals[i]) return NULL;
+        if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) {
+            if (slot) *slot = i;
+            return m->vals[i];
+        }
+    }
+}
 static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
     if (!m->n) return NULL;
     if (m->klen == 8) {   // 8-byte keys (serials, pointers): one word compared per probe instead of a memcmp call with a run-time length (same probes, same answer; MacNativeGames 7431eb7)
@@ -42,10 +54,7 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
             if (p[0] == kk[0] && p[1] == kk[1] && p[2] == kk[2]) return m->vals[i];
         }
     }
-    for (uint32_t i = (uint32_t)nvn_hm_hash(k, m->klen) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
-        if (!m->vals[i]) return NULL;
-        if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) return m->vals[i];
-    }
+    return nvn_hm_probe(m, k, NULL);
 }
 static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v);
 static inline void nvn_hm_grow(nvn_hmap *m) {

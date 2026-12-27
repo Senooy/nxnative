@@ -1200,9 +1200,16 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** with present snapshots on (`DM_PRESENT_SNAP`, the iOS launcher's **Frame buffering**), a frozen, corrupted picture from the first presents; the first error is already `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` ("Ignored (for causing prior/excessive GPU errors)") on the display command buffer, then on every upload, segment and submission command buffer, and `[RED] present snapshots: the previous copy into a ring slot did not finish within 2 s`. With snapshots off the same game runs.
 - **Cause:** the case of [the entry above](#the-residency-set-committed-before-a-present), on the snapshot path: `snap_take` resolves the presented texture and copies it into a ring slot on the game's queue before `present_now` runs, and only `present_now` committed the residency set. A window texture presented before any submission had used it was outside the committed set when the copy read it. The copy's command buffer has no error handler, so its fault shows only as the ignored command buffers after it.
-- **Fix:** `snap_take` commits the residency set after resolving the source (`res_commit`, free when nothing changed), for every game.
+- **Fix:** `snap_take` publishes additions after resolving the source, including the first swapchain texture. [Small removal batches](#small-residency-removals-triggered-immediate-commits) can wait.
 - **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) 1.0.4 on an iPad mini 7 (A17 Pro), which presents three times before its first submission ([GitHub issue #626](https://github.com/seedds/nxnative/issues/626)). The reporter's Apple M4 test did not fault without the fix.
 - **Not checked:** the iPad with the fix.
+
+### Small residency removals triggered immediate commits
+
+- **Symptom:** repeated residency commits during frames using present snapshots.
+- **Cause:** the snapshot copy flushed even small removal batches that the main queue had deferred. A removal arriving during another thread's commit could also hide an addition that was still being published.
+- **Fix:** both paths use `res_commit_lazy`. Additions, memory pressure and urgent heap reclamation still force a commit. An empty or deferred queue waits for any in-progress commit after releasing the queue lock. `t_res_commit` and `t_present_snap` cover concurrent publication, queue execution and first use of a snapshot source.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
 
 ### A residency commit stays blocked in the iPhone kernel
 
@@ -1392,6 +1399,20 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** NVN2 lets a game shade tiles of a pass at a coarser rate. Metal's render passes have no per-tile rate: a rasterization rate map resamples the whole target instead, which is another thing.
 - **Fix:** `hle_nvn.c` accepts the three calls and records nothing. Shading every pixel is the most any rate asks for, so the picture is the same or sharper, and the only cost is GPU time where the game meant to save it. This drops a feature rather than emulating it, and the choice is a platform limit.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md), every frame; [Splatoon Raiders](../../dm/games/0400380020056000/README.md), the palette.
+
+### Variable rate shading added a resolve to standalone depth passes
+
+- **Symptom:** with `DM_NVN_VRS=1` or `2`, a short depth-only pass takes longer to resolve than to draw.
+- **Cause:** starting a rate map on a depth target changes its physical coordinates. The next ordinary depth read needs a scratch copy and a full-size `fs_vrs_d` draw. A depth-only pass can have very little fragment work to save.
+- **Fix:** `rp_begin_ex_` starts a map only with a persistent colour attachment. A depth-only pass can continue a live map when it loads the same depth subresource in the same physical coordinates. `t_phase2_gpu` checks both full-size depth coverage and continuation without an intermediate resolve.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
+### Variable rate shading recreated resolve textures as sizes changed
+
+- **Symptom:** with `DM_NVN_VRS` enabled, temporary texture and rate-map parameter buffer allocations keep recurring after warm-up.
+- **Cause:** every distinct physical size needed its own exact-match scratch texture. The smaller rate-map cache could recycle a slot while an unresolved target still referenced its parameters.
+- **Fix:** `vrs_scratch_get_excl` reuses the smallest matching format that covers the copy, grows smaller entries and excludes textures reserved by this batch. The cache still holds at most 32 textures. The resolve shaders use texel coordinates and clamp reads to the copied region, including the last bilinear tap. Memory pressure can reclaim oversized entries. Rate-map replacement skips every live reference and reserves space for the next candidate. `t_phase2_gpu` checks colour and depth readback, concurrent batch slots, map replacement and pressure trimming.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
 
 ### Screenshots of a cropped window held what lay outside the crop
 
@@ -2444,9 +2465,10 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 ### Buffer copies through aliased Metal addresses
 
 - **Symptom:** a buffer copy, inline update or fill completes, but a following copy through another Metal buffer over the same allocation reads stale bytes.
-- **Cause:** Metal buffers over one allocation have distinct GPU addresses. Device visibility alone does not flush their alias caches. Sparse virtual pools also give the same physical bytes distinct guest addresses, so the copy encoder's guest-range dependency checks can miss a conflict entirely; barriers at encoder boundaries cannot order copies within that encoder.
-- **Fix:** `blit_buf` marks encoders containing buffer copies, updates or fills; their start, intra-encoder and end barriers include `MTL4VisibilityOptionResourceAlias`. Operations touching a sparse virtual range (`nvn_sparse_alias`) receive conservative barriers against prior and subsequent operations, since a mapped run can span unrelated physical allocations. Ordinary buffers retain range-based batching. Texture-only and helper encoders keep their existing visibility options.
+- **Cause:** Metal buffers over one allocation have distinct GPU addresses. Device visibility alone does not flush their alias caches. Pool overlap tracking misses a second no-copy buffer over the same bytes, even when the pool address is cached. Sparse virtual pools can also give the same physical bytes distinct guest addresses, so range checks can miss a conflict within one encoder.
+- **Fix:** `blit_buf` compares each guest endpoint's actual Metal buffer with the current pool cache entry for the entire range. A miss, a different buffer or a known overlap requires `MTL4VisibilityOptionResourceAlias`. A device-only end barrier cannot satisfy that requirement on the next encoder. A copy that introduces an alias in an open encoder can still request the flush. Sparse virtual ranges (`nvn_sparse_alias`) remain ordered against prior and subsequent operations. Ordinary buffers retain range-based batching.
 - **Check:** `make -C dm/gfx/tests GAME=010015100B514000 check_t_copy_alias` exercises two no-copy buffers over one allocation, physical-to-virtual, virtual-to-physical and virtual-to-virtual sparse aliases, copies, inline updates and both fill paths, within one encoder and across encoder boundaries, with direct and deferred encoding and Metal validation. On an M4 Pro, the original host failed 37 of 101 checks; [PR #200](https://github.com/seedds/nxnative/pull/200) alone left 24 failures from missed intra-encoder sparse dependencies; the complete fix passes all 101 in both encoding modes.
+  - On M5 Pro, the extended test also uses a registered pool buffer on just the writing or reading side and checks that an ordinary pool write keeps device-only visibility. Six reads failed before the buffer identity check. All 140 checks pass with `DM_NVN_SYNC_OPT=1` in both encoding modes.
 - **Found on:** synthetic regression using the sparse mapping mechanism of [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md); the game and iPhone have not been rerun for this change. The no-copy buffer failure was reported by MacNativeGames (`803128e`) in PR #200 and reproduced here.
 
 ### Indexed geometry uploads inside a render pass
