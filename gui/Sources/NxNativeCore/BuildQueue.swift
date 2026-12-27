@@ -12,6 +12,9 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
     public let appPath: String?
     /// Expected 16-hex title ID for an in-place rebuild (`--expect-title-id`); never persisted in build history.
     public let expectedTitleID: String?
+    /// Optional iOS deployment identity (`deviceUDID::teamID::bundleID`) so builds targeting different devices
+    /// are never falsely deduplicated in the queue.
+    public let deploymentKey: String?
 
     public init(
         id: UUID = UUID(),
@@ -19,7 +22,8 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         config: BuildJobConfig,
         remember: BuildJobConfig? = nil,
         appPath: String? = nil,
-        expectedTitleID: String? = nil
+        expectedTitleID: String? = nil,
+        deploymentKey: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -27,6 +31,7 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         self.remember = remember
         self.appPath = appPath
         self.expectedTitleID = expectedTitleID
+        self.deploymentKey = deploymentKey
     }
 
     private static let packageExtensions: Set<String> = ["nup", "nsp", "xci", "nsz", "xcz"]
@@ -92,7 +97,7 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         let c = config
         let trim: (String) -> String = { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let output = trim(c.outputPath)
-        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), c.program.map(String.init) ?? "", trim(c.packageVersion)]
+        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), c.program.map(String.init) ?? "", trim(c.packageVersion), trim(deploymentKey ?? "")]
         if c.platform == .macApp && Self.usesImplicitMacProductName(outputPath: output) {
             parts.append(Self.normalizedMacAppName(c.appName))
         }

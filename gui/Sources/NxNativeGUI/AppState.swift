@@ -21,14 +21,135 @@ public struct BuildLogLine: Identifiable, Equatable {
     public let isStderr: Bool
 }
 
+public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
+    case library = "Library"
+    case importGame = "Cartridge Press"
+    case devices = "iPhone & iPad"
+    case storage = "Storage"
+
+    public var id: String { rawValue }
+
+    public var symbolName: String {
+        switch self {
+        case .library: return "square.grid.2x2.fill"
+        case .importGame: return "square.stack.3d.up.fill"
+        case .devices: return "iphone"
+        case .storage: return "internaldrive.fill"
+        }
+    }
+}
+
+public enum ImportBuildTarget: String, CaseIterable, Identifiable, Sendable {
+    case macApp = "Mac Console"
+    case iosDevice = "iPhone / iPad"
+    case iosIPA = "Unsigned IPA"
+
+    public var id: String { rawValue }
+
+    public var symbolName: String {
+        switch self {
+        case .macApp: return "laptopcomputer"
+        case .iosDevice: return "iphone"
+        case .iosIPA: return "shippingbox"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .macApp: return "Play directly on this Mac (.app)"
+        case .iosDevice: return "Press, sign & flash in 1 click"
+        case .iosIPA: return "Export for AltStore / SideStore"
+        }
+    }
+}
+
+public struct PendingIOSDeployment: Sendable {
+    public let jobID: UUID
+    public let workDir: URL
+    public let workspaceURL: URL
+    public let device: IOSDevice
+    public let team: AppleSigningTeam
+    public let bundleID: String
+    public let gpuArch: String?
+    public let fallbackTitle: String
+    public let fallbackTitleID: String
+    public let fallbackVersion: String
+    public let iconPath: String?
+    public let launchAfterInstall: Bool
+}
+
 @MainActor
 @Observable
 public final class AppState {
-    // Active sheets / panels
+    // Navigation & active sheets / panels
+    public var selectedTab: SidebarTab = .library
     public var selectedGameForSheet: GameBundle?
     public var showingSettingsSheet = false
     public var showingUpdateSheet = false
     public var showEnvironmentPanel = false
+
+    // Import & Pre-validation (Game + Update + DLC)
+    public var importBasePath = ""
+    public var importUpdatePaths: [String] = []
+    public var importDLCPaths: [String] = []
+    public var importTarget: ImportBuildTarget = .macApp
+    public var importSelectedVersion = ""
+    public var importUseGPUArchive = true
+    public var importLaunchAfterInstall = true
+    public var inspectionReport: GameInspectionReport?
+    public var inspectionIcon: NSImage?
+    public var isInspecting = false
+    public var importStagingError: String?
+    internal var inspectionTask: Task<Void, Never>?
+    internal var inspectionCancelToken: GameInspectionCancelToken?
+    internal var inspectionGeneration: UInt64 = 0
+    internal var suppressNextVersionInspect = false
+    internal var ownedStagingByJobID: [UUID: StagedGameInput] = [:]
+
+    // Shader details per game (`game.id`) & live build shader tracking
+    public var shaderStatuses: [String: GameShaderStatus] = [:]
+    public var buildShadersStaleNotice: String?
+
+    // Storage
+    public var storageSummary = StorageSummary()
+    public var isScanningStorage = false
+    public var autoCleanAfterBuild: Bool {
+        didSet { defaults.set(autoCleanAfterBuild, forKey: Keys.autoCleanAfterBuild) }
+    }
+    internal var storageScanTask: Task<Void, Never>?
+
+    // iPhone & iPad Devices, Signing & 1-Click Deployment
+    public var iosDevices: [IOSDevice] = []
+    public var isRefreshingDevices = false
+    public var signingTeams: [AppleSigningTeam] = []
+    public var selectedDeviceID: String {
+        didSet { defaults.set(selectedDeviceID, forKey: Keys.selectedDeviceID) }
+    }
+    public var selectedTeamID: String {
+        didSet { defaults.set(selectedTeamID, forKey: Keys.selectedTeamID) }
+    }
+    public var bundleIDPrefix: String {
+        didSet { defaults.set(bundleIDPrefix, forKey: Keys.bundleIDPrefix) }
+    }
+    public var iosInstalledApps: [IOSInstalledApp] = []
+    public var isDeployingIOS = false
+    public var iosDeployPhase: IOSDeployPhase?
+    public var iosDeployTargetName = ""
+    public var iosDeployDeviceName = ""
+    public var iosDeployFraction: Double?
+    public var iosDeployProgressText = ""
+    public var iosDeployBundleSizeBytes: Int64?
+    public var iosDeployStartedAt: Date?
+    public var iosDeployLogs: [String] = []
+    public var iosDeployError: String?
+    public var iosDeployNotice: String?
+    public var iosLaunchWarning: String?
+    public var iosStoreError: String?
+    public var lastFailedIOSDeployRequest: IOSDeployRequest?
+    public var retryableIOSArtifact: IOSPreparedArtifact?
+    internal var pendingIOSDeployments: [UUID: PendingIOSDeployment] = [:]
+    internal let iosSigningStore = IOSSigningStore()
+    internal let iosDeployer = IOSDeployer()
 
     // App Updater
     public let currentAppVersion: String
@@ -56,7 +177,10 @@ public final class AppState {
         didSet { defaults.set(pythonPath, forKey: Keys.pythonPath) }
     }
     public var defaultKeysPath: String {
-        didSet { defaults.set(defaultKeysPath, forKey: Keys.defaultKeys) }
+        didSet {
+            defaults.set(defaultKeysPath, forKey: Keys.defaultKeys)
+            buildConfig.keysPath = defaultKeysPath
+        }
     }
     public var libraryFolders: [String] {
         didSet { defaults.set(libraryFolders, forKey: Keys.libraryFolders) }
@@ -81,6 +205,7 @@ public final class AppState {
     public private(set) var isScanningLibrary = false
     private var libraryScanTask: Task<Void, Never>?
     private var libraryScanGeneration: UInt64 = 0
+    private var lastActivationRefreshAt: Date = .distantPast
     public var runningGameIDs: Set<String> = []
     public var stoppingGameIDs: Set<String> = []
     public var trashingGameIDs: Set<String> = []
@@ -96,10 +221,16 @@ public final class AppState {
     /// The builds waiting behind the running one, the running one, and those finished this session (newest first).
     public private(set) var buildQueue = BuildQueue()
     public private(set) var currentBuild: QueuedBuild?
-    public private(set) var finishedBuilds: [FinishedBuild] = []
+    public internal(set) var finishedBuilds: [FinishedBuild] = []
+    /// True while a build, iOS deployment, or build-folder deletion is running, so incoming work serializes cleanly.
+    public var isBuildBusy: Bool {
+        isBuilding || isDeployingIOS || currentBuild != nil || isCleaningBuildFolder
+    }
+    public var lastBuildTargetPlatform: BuildPlatform = .macApp
+    public var lastBuildOutputURL: URL?
     /// True while a build-folder deletion (manual or post-build) is running so builds queue until it finishes.
-    public private(set) var isCleaningBuildFolder = false
-    private let buildHistory = BuildHistory()
+    public internal(set) var isCleaningBuildFolder = false
+    internal let buildHistory = BuildHistory()
     public var isBuilding = false
     public var buildStageIndex = 0
     public var buildStageTotal = 0
@@ -112,11 +243,15 @@ public final class AppState {
     public var buildNote = ""
     public var buildETASeconds: Double?
     public var buildElapsedSeconds: Double = 0
+    public var buildStartedAt: Date?
+    public var buildStageStartedAt: Date?
+    public var buildLatestStatusLine = ""
     public var buildDetectedGame: BuildEvent.GameInfo?
     public var buildDetectedIcon: NSImage?
     public var buildStages: [BuildStageRecord] = []
     public var buildLogs: [BuildLogLine] = []
     public var buildExitStatus: BuildExitStatus?
+    private var buildSleepToken: NSObjectProtocol?
 
     // Environment Check & Repair
     public var healthChecks: [ToolCheckItem] = []
@@ -140,6 +275,10 @@ public final class AppState {
         static let globalCloudFolder = "gui.globalCloudFolder"
         static let appsFolder = "gui.appsFolder"
         static let buildsFolder = "gui.buildsFolder"
+        static let autoCleanAfterBuild = "gui.autoCleanAfterBuild"
+        static let selectedDeviceID = "gui.selectedDeviceID"
+        static let selectedTeamID = "gui.selectedTeamID"
+        static let bundleIDPrefix = "gui.bundleIDPrefix"
     }
 
     public init() {
@@ -195,12 +334,18 @@ public final class AppState {
         self.globalCloudSavesFolder = UserDefaults.standard.string(forKey: Keys.globalCloudFolder) ?? ""
         self.appsFolder = UserDefaults.standard.string(forKey: Keys.appsFolder) ?? ""
         self.buildsFolder = UserDefaults.standard.string(forKey: Keys.buildsFolder) ?? ""
+        self.autoCleanAfterBuild = UserDefaults.standard.bool(forKey: Keys.autoCleanAfterBuild)
+        self.selectedDeviceID = UserDefaults.standard.string(forKey: Keys.selectedDeviceID) ?? ""
+        self.selectedTeamID = UserDefaults.standard.string(forKey: Keys.selectedTeamID) ?? ""
+        self.bundleIDPrefix = UserDefaults.standard.string(forKey: Keys.bundleIDPrefix) ?? ""
+        self.iosInstalledApps = iosSigningStore.loadAll()
 
         self.buildConfig.keysPath = resolvedKeys
         if !resolvedKeys.isEmpty && resolvedKeys != savedKeys {
             UserDefaults.standard.set(resolvedKeys, forKey: Keys.defaultKeys)
         }
         refreshLibrary()
+        refreshIOSDevicesAndTeams()
         if let bundledRes, readyBundledURL == nil {
             prepareBundledRepoInBackground(archiveURL: bundledRes.archive, stamp: bundledRes.stamp, hadSavedPython: !(savedPy ?? "").isEmpty)
         } else {
@@ -288,6 +433,14 @@ public final class AppState {
             .map { URL(fileURLWithPath: $0) }
     }
 
+    /// Debounced activation refresh to avoid redundant multi-GB library & storage walks on rapid app switching.
+    public func refreshOnAppActivate() {
+        let now = Date()
+        guard now.timeIntervalSince(lastActivationRefreshAt) >= 5.0 else { return }
+        lastActivationRefreshAt = now
+        refreshLibrary(showProgress: false)
+    }
+
     public func refreshLibrary(showProgress: Bool = true) {
         libraryScanTask?.cancel()
         libraryScanGeneration &+= 1
@@ -311,6 +464,7 @@ public final class AppState {
                 self.isScanningLibrary = false
                 self.refreshFreshness()
                 self.refreshCleanableBuildFolders()
+                self.refreshStorage()
             }
         }
     }
@@ -328,24 +482,34 @@ public final class AppState {
 
     public func refreshFreshness() {
         freshnessTask?.cancel()
-        guard let repo = repoRootURL else { freshness = [:]; return }
-        let stamps = games.map { ($0.id, $0.chain, $0.commit) }
+        guard let repo = repoRootURL else { freshness = [:]; shaderStatuses = [:]; return }
+        let snapshotGames = games
+        let history = buildHistory
         freshnessTask = Task.detached(priority: .utility) { [weak self] in
             let git = CheckoutState.systemGit(repoRoot: repo)
             let checkout = CheckoutState.read(repoRoot: repo, git: git)
             var result: [String: AppFreshness] = [:]
+            var shaderResult: [String: GameShaderStatus] = [:]
             var cache: [String: AppFreshness] = [:]
-            for (id, chain, commit) in stamps {
+            for game in snapshotGames {
                 if Task.isCancelled { return }
-                let key = "\(chain ?? "")\0\(commit ?? "")"
-                let value = cache[key] ?? checkout.freshness(appChain: chain, appCommit: commit, git: git)
+                let key = "\(game.chain ?? "")\0\(game.commit ?? "")"
+                let value = cache[key] ?? checkout.freshness(appChain: game.chain, appCommit: game.commit, git: git)
                 cache[key] = value
-                result[id] = value
+                result[game.id] = value
+                let buildDir = history.recordedBuildFolder(titleID: game.titleID)
+                shaderResult[game.id] = ShaderStatusInspector.inspect(
+                    game: game,
+                    freshness: value,
+                    checkout: checkout,
+                    buildFolder: buildDir
+                )
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard !Task.isCancelled else { return }
                 self?.freshness = result
+                self?.shaderStatuses = shaderResult
             }
         }
     }
@@ -545,30 +709,36 @@ public final class AppState {
 
     // MARK: - Building Games
 
-    /// True while a build or a build-folder deletion is running, so incoming builds wait in the queue.
-    public var isBuildBusy: Bool {
-        isBuilding || currentBuild != nil || isCleaningBuildFolder
-    }
-
-    /// The builder's Build, and its Add to Queue while a build runs: the builder's settings as they are now, so editing
-    /// the form afterwards does not change a build already waiting.
-    public func startBuild() {
-        enqueue(.fromBuilder(buildConfig))
-    }
-
-    /// Starts `job` when nothing is building, else queues it behind the others. False when the same work is already
+    /// Starts `job` when nothing is busy, else queues it behind the others. False when the same work is already
     /// running or waiting (the same app rebuilt, the same input built to the same place).
     @discardableResult
     public func enqueue(_ job: QueuedBuild) -> Bool {
         if isBuildBusy {
-            return buildQueue.enqueue(job, running: currentBuild)
+            let accepted = buildQueue.enqueue(job, running: currentBuild)
+            if !accepted {
+                pendingIOSDeployments.removeValue(forKey: job.id)
+                ownedStagingByJobID.removeValue(forKey: job.id)?.cleanup()
+            }
+            return accepted
         }
         start(job)
         return true
     }
 
-    public func removeQueued(_ id: UUID) { buildQueue.remove(id: id) }
-    public func clearQueue() { buildQueue.clear() }
+    public func removeQueued(_ id: UUID) {
+        buildQueue.remove(id: id)
+        pendingIOSDeployments.removeValue(forKey: id)
+        ownedStagingByJobID.removeValue(forKey: id)?.cleanup()
+    }
+
+    public func clearQueue() {
+        for job in buildQueue.pending {
+            pendingIOSDeployments.removeValue(forKey: job.id)
+            ownedStagingByJobID.removeValue(forKey: job.id)?.cleanup()
+        }
+        buildQueue.clear()
+    }
+
     public func clearFinishedBuilds() { finishedBuilds.removeAll() }
 
     /// Standardized bundle paths of currently running apps (GUI-tracked games plus externally launched bundles).
@@ -604,13 +774,15 @@ public final class AppState {
         return buildQueue.containsSameWork(as: .fromBuilder(buildConfig), running: currentBuild)
     }
 
-    private func startNextBuild() {
+    internal func startNextBuild() {
         guard !isBuildBusy, let next = buildQueue.popNext() else { return }
         start(next)
     }
 
-    /// Records how `job` ended without running it, and goes on with the queue.
+    /// Records how `job` ended without running it, cleans up its staging/deployment metadata, and goes on with the queue.
     private func skip(_ job: QueuedBuild, _ reason: String) {
+        pendingIOSDeployments.removeValue(forKey: job.id)
+        ownedStagingByJobID.removeValue(forKey: job.id)?.cleanup()
         finishedBuilds.insert(FinishedBuild(title: job.title, succeeded: false, summary: reason), at: 0)
         currentBuild = nil
         startNextBuild()
@@ -644,6 +816,13 @@ public final class AppState {
         }
 
         isBuilding = true
+        lastBuildTargetPlatform = config.platform
+        lastBuildOutputURL = nil
+        iosDeployError = nil
+        iosDeployNotice = nil
+        iosLaunchWarning = nil
+        lastFailedIOSDeployRequest = nil
+        retryableIOSArtifact = nil
         buildStageIndex = 0
         buildStageTotal = 0
         buildStageName = "Starting build…"
@@ -655,11 +834,16 @@ public final class AppState {
         buildNote = ""
         buildETASeconds = nil
         buildElapsedSeconds = 0
+        buildStartedAt = Date()
+        buildStageStartedAt = Date()
+        buildLatestStatusLine = ""
         buildDetectedGame = nil
         buildDetectedIcon = nil
+        buildShadersStaleNotice = nil
         buildStages = []
         buildLogs = []
         buildExitStatus = nil
+        beginBuildSleepAssertion(reason: "Building \(job.title)")
 
         let jobID = job.id
         // BuildRunner delivers callbacks serially; DispatchQueue.main.async preserves strict FIFO ordering onto @MainActor
@@ -709,9 +893,25 @@ public final class AppState {
             )
         } catch {
             isBuilding = false
+            endBuildSleepAssertion()
             buildExitStatus = .failed(code: 1, lastError: error.localizedDescription)
             appendBuildLog(error.localizedDescription, isError: true, isStderr: true)
             skip(job, error.localizedDescription)
+        }
+    }
+
+    private func beginBuildSleepAssertion(reason: String) {
+        endBuildSleepAssertion()
+        buildSleepToken = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .userInitiated],
+            reason: reason
+        )
+    }
+
+    private func endBuildSleepAssertion() {
+        if let token = buildSleepToken {
+            ProcessInfo.processInfo.endActivity(token)
+            buildSleepToken = nil
         }
     }
 
@@ -720,13 +920,17 @@ public final class AppState {
         games.filter { freshness[$0.id]?.isOutdated == true }
     }
 
-    private var effectiveKeysPath: String {
-        let candidate = buildConfig.keysPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preferred = candidate.isEmpty ? defaultKeysPath.trimmingCharacters(in: .whitespacesAndNewlines) : candidate
-        if let resolved = RepoLocator.autoDetectProdKeys(savedPath: preferred.isEmpty ? nil : preferred) {
+    internal var effectiveKeysPath: String {
+        let preferred = defaultKeysPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = preferred.isEmpty ? buildConfig.keysPath.trimmingCharacters(in: .whitespacesAndNewlines) : preferred
+        if let resolved = RepoLocator.autoDetectProdKeys(savedPath: candidate.isEmpty ? nil : candidate) {
             return resolved
         }
-        return preferred
+        return candidate
+    }
+
+    public func startBuild() {
+        enqueue(.fromBuilder(buildConfig))
     }
 
     /// Rebuilds `game` with its saved build settings (from `last_build.json` or GUI history), over the app in place:
@@ -891,6 +1095,7 @@ public final class AppState {
                 guard let self else { then?(); return }
                 if deleted { self.cleanableBuildTargets.removeValue(forKey: tid) }
                 self.refreshCleanableBuildFolders()
+                self.refreshStorage()
                 self.cleanMessage = message
                 self.isCleaningBuildFolder = false
                 then?()
@@ -913,6 +1118,7 @@ public final class AppState {
             buildStageTotal = info.n
             buildStageName = info.name
             buildStepName = info.step
+            buildStageStartedAt = Date()
             buildFraction = nil
             buildDone = 0
             buildTotal = 0
@@ -922,6 +1128,7 @@ public final class AppState {
             buildStageIndex = info.k
             buildStageName = info.name
             buildStepName = info.step
+            buildStageStartedAt = Date()
             buildFraction = nil
             buildDone = 0
             buildTotal = 0
@@ -949,6 +1156,7 @@ public final class AppState {
             ))
         case .shadersStale(let info):
             let msg = "Rebuilding \(info.count) shader libraries (\(info.reason): \(info.oldValue) → \(info.newValue))"
+            buildShadersStaleNotice = msg
             appendBuildLog(msg, isError: false, isStderr: false)
         case .game(let info):
             buildDetectedGame = info
@@ -963,6 +1171,10 @@ public final class AppState {
                 buildRunner.cancel()
             }
         case .say(let info):
+            let trimmed = info.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                buildLatestStatusLine = trimmed
+            }
             appendBuildLog(info.message, isError: info.isError, isStderr: false)
         case .unknown:
             break
@@ -971,16 +1183,25 @@ public final class AppState {
 
     private func handleBuildCompletion(_ status: BuildExitStatus) {
         isBuilding = false
+        endBuildSleepAssertion()
         buildExitStatus = status
         let finished = currentBuild
         let detected = buildDetectedGame
+        let pendingDeploy = finished.flatMap { pendingIOSDeployments.removeValue(forKey: $0.id) }
         if let finished {
+            ownedStagingByJobID.removeValue(forKey: finished.id)?.cleanup()
+        }
+        if let outPath = detected?.outPath, !outPath.isEmpty {
+            lastBuildOutputURL = URL(fileURLWithPath: outPath)
+        }
+        if let finished, pendingDeploy == nil || !status.isSuccess {
             finishedBuilds.insert(FinishedBuild(title: detected?.name ?? finished.title, succeeded: status.isSuccess,
                                                 summary: status.summary), at: 0)
         }
         currentBuild = nil
 
         var cleanAfter: (tid: String, name: String, target: CleanableBuildTarget)?
+        var startedIOSDeploy = false
         if status.isSuccess {
             buildFraction = 1.0
             if let tid = detected?.titleID, let finished {
@@ -1004,13 +1225,56 @@ public final class AppState {
                 }
             }
             refreshCleanableBuildFolders()
+            refreshStorage()
+            if let pending = pendingDeploy {
+                let finalTitleID = detected?.titleID ?? pending.fallbackTitleID
+                let finalName = detected?.name ?? pending.fallbackTitle
+                let finalVersion = detected?.version ?? pending.fallbackVersion
+                let finalIcon = Self.persistCartridgeArtwork(from: detected?.iconPath ?? pending.iconPath, titleID: finalTitleID)
+                let req = IOSDeployRequest(
+                    titleID: finalTitleID,
+                    gameName: finalName,
+                    version: finalVersion,
+                    workDir: pending.workDir,
+                    workspaceURL: pending.workspaceURL,
+                    device: pending.device,
+                    team: pending.team,
+                    bundleID: pending.bundleID,
+                    gpuArch: pending.gpuArch,
+                    iconPath: finalIcon,
+                    launchAfterInstall: pending.launchAfterInstall
+                )
+                startedIOSDeploy = true
+                deployPreparedIOS(req)
+            }
         }
 
         if let clean = cleanAfter {
-            // If deletion starts, isCleaningBuildFolder holds the queue until completion or cancellation; otherwise startNextBuild runs now.
             cleanBuildFolder(titleID: clean.tid, name: clean.name, expectedTarget: clean.target)
         }
-        startNextBuild()
+        if !startedIOSDeploy {
+            startNextBuild()
+        }
+    }
+
+    private static func persistCartridgeArtwork(from sourcePath: String?, titleID: String) -> String? {
+        guard let sourcePath, !sourcePath.isEmpty, FileManager.default.isReadableFile(atPath: sourcePath) else {
+            return nil
+        }
+        let fm = FileManager.default
+        let cacheDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/nxnative/icon-cache", isDirectory: true)
+        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let ext = URL(fileURLWithPath: sourcePath).pathExtension
+        let dst = cacheDir.appendingPathComponent("\(titleID.uppercased()).\(ext.isEmpty ? "jpg" : ext)")
+        if URL(fileURLWithPath: sourcePath).standardizedFileURL == dst.standardizedFileURL {
+            return dst.path
+        }
+        try? fm.removeItem(at: dst)
+        if (try? fm.copyItem(at: URL(fileURLWithPath: sourcePath), to: dst)) != nil {
+            return dst.path
+        }
+        return sourcePath
     }
 
     private func appendBuildLog(_ text: String, isError: Bool, isStderr: Bool) {

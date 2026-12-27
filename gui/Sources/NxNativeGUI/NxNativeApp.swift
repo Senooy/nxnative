@@ -20,13 +20,14 @@ struct NxNativeApp: App {
     var body: some Scene {
         WindowGroup("nxnative") {
             ContentView(state: state)
-                .frame(minWidth: 740, minHeight: 560)
-                // a pull, branch switch, or Finder delete happens in another app: refresh on coming back
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 940, minHeight: 640)
+                // a pull, branch switch, or Finder delete happens in another app: debounced refresh on coming back
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    state.refreshLibrary(showProgress: false)
+                    state.refreshOnAppActivate()
                 }
         }
-        .defaultSize(width: 900, height: 740)
+        .defaultSize(width: 1140, height: 780)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
@@ -36,16 +37,32 @@ struct NxNativeApp: App {
             }
 
             CommandGroup(replacing: .newItem) {
+                Button("Import Game") {
+                    state.selectedTab = .importGame
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
                 Button("Rescan Games") {
                     state.refreshLibrary()
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
                 Button("Check Environment") {
-                    state.showEnvironmentPanel = true
+                    state.showingSettingsSheet = true
                     state.runHealthCheck()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Library") { state.selectedTab = .library }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Import") { state.selectedTab = .importGame }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("iPhone & iPad") { state.selectedTab = .devices }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Storage") { state.selectedTab = .storage }
+                    .keyboardShortcut("4", modifiers: .command)
             }
         }
     }
