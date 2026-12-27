@@ -9,7 +9,6 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -237,14 +236,14 @@ static int map_swz_pages(uintptr_t cur_addr, const uint8_t *src, size_t nbytes, 
     memcpy(stage, src, nbytes);
     int rc = -1;
     if (mprotect(stage, nbytes, want_prot) == 0) {
-        mach_vm_address_t dst = (mach_vm_address_t)cur_addr;
+        vm_address_t dst = (vm_address_t)cur_addr;
         vm_prot_t cur_prot = 0, max_prot = 0;
-        kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, nbytes, 0,
-                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                         mach_task_self(), (mach_vm_address_t)stage,
-                                         FALSE, &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
+        kern_return_t kr = vm_remap(mach_task_self(), &dst, nbytes, 0,
+                                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                    mach_task_self(), (vm_address_t)stage,
+                                    FALSE, &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
         if (kr == KERN_SUCCESS) rc = 0;
-        else LOG("[RED] nvn_resurrect: mach_vm_remap(%p, %zu) failed kr=%d", (void *)cur_addr, nbytes, kr);
+        else LOG("[RED] nvn_resurrect: vm_remap(%p, %zu) failed kr=%d", (void *)cur_addr, nbytes, kr);
     }
     munmap(stage, nbytes);
     return rc;
